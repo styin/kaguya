@@ -171,7 +171,7 @@ uv tool install mypy
 git clone <this-repo> kaguya && cd kaguya
 cd talker   && uv sync --dev   && cd ..
 cd console  && npm ci          && cd ..
-cd gateway  && cargo build     && cd ..
+cargo build --workspace    # Gateway, Supervisor and kaguya-protocol
 ```
 
 #### Linux / WSL

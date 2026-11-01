@@ -2,11 +2,11 @@
 
 **Version:** 0.1.0
 
-**Updated:** 2026-10-30
+**Updated:** 2026-11-01
 
 **Scope:** Existing voice-stack baseline, Gateway refactor, and the next application systems
 
-**Progress evidence:** R1a instance/deployment closure and the fixed-scope protocol cleanup are implemented on `sessions` with focused Windows validation. The R1a review follow-up (single in-process scope, process-boundary checks only, per-user instance locks, `init-instance --dry-run`, `fork-instance`) has Linux validation (§2.3); supported-host/deployment acceptance remains open. The selected R1b generation/session/utterance renames are implemented; the complete naming inventory and acceptance remain open. R1c and the accepted R1d follow-up remain unimplemented.
+**Progress evidence:** R1a instance/deployment closure and the fixed-scope protocol cleanup are implemented on `sessions` with focused Windows validation. The R1a review follow-up (single in-process scope, process-boundary checks only, per-user instance locks, `init-instance --dry-run`, `fork-instance`) has Linux validation (§2.3); supported-host/deployment acceptance remains open. `session-2` continues from `sessions` with the Rust Cargo workspace and `kaguya-protocol` crate, and is where R1b is built. The selected R1b generation/session/utterance renames are implemented; the complete naming inventory and acceptance remain open. The generation-correctness step, R1c and the accepted R1d follow-up remain unimplemented.
 
 ## 0. How to Use This Plan
 
@@ -137,7 +137,9 @@ not exercised in this run.
 After the Cargo workspace refactor (2026-10-31, Linux): `kaguya-protocol` 1 test
 (the scope-validation test, previously compiled into both crates); Gateway 120 +
 6 CLI, `dev-console` 122 + 6 + 1; Supervisor 36 library and 3 + 3 + 11
-integration tests with `--test-threads=1`; `cargo fmt --all --check`. These checks do not establish live
+integration tests with `--test-threads=1`; `cargo fmt --all --check`.
+
+These checks do not establish live
 voice/GPU/browser acceptance, cross-host Windows/macOS/Linux operation, or
 completion of the deferred R1-R8 systems. The audit removed compatibility
 scaffolding and false-success paths; remaining architecture work stays in the
@@ -148,7 +150,7 @@ stages below.
 | Stage | Focus | Main prerequisites | Status |
 | --- | --- | --- | --- |
 | R0 | Structural extraction and documentation alignment | Existing baseline | Complete for this extraction; Windows checks passed; R8 responsiveness/live/cross-host acceptance remains open |
-| R1 | Instance/session identity; generation semantics; persistence; configuration foundation | R0 | R1a implementation/Windows checks present; R1a host/deployment acceptance and R1b → R1c → R1d remain |
+| R1 | Instance/session identity; generation semantics; persistence; configuration foundation | R0 | R1a implementation with Windows and Linux checks present; R1a host/deployment acceptance and R1b → generation correctness → R1c → R1d remain |
 | R2 | Policy management | R1 identity and R1d deployment policy foundation | Pending |
 | R3 | Task management and lifecycle | R1; R2 approval semantics | Volatile delegation precursor only |
 | R4 | Workspace management and lifecycle | R1/R3 association contracts | Configured-root precursor only |
