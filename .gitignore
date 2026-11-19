@@ -10,8 +10,11 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Gateway (Rust)
+# Rust workspace build output
 /target/
+# Build output from before the workspace consolidation
+/gateway/target/
+/supervisor/target/
 **/*.rs.bk
 
 # Talker (Python)
@@ -42,6 +45,9 @@ dist/
 # Claude Code local settings (per-developer, not shared)
 .claude/
 .codex/
+
+# DeepSeek Harness local state (system maps, etc.)
+.dsh/
 
 # Local data
 /config/kaguya.local.toml
