@@ -13,7 +13,7 @@ class TalkerConfig(BaseSettings):
     whisper_compute_type: str = "int8"
     whisper_language: str = "en"
 
-    # Turn detection implementation defaults.
+    # Endpointing implementation defaults.
     silence_threshold_ms: int = 800
     syntax_silence_threshold_ms: int = 300
     silence_tick_interval_ms: int = 50

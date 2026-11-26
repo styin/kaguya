@@ -1,11 +1,11 @@
 import { useSyncExternalStore } from "react";
 import { config } from "./config";
 import type {
-  AssistantTurn,
   EgressMessage,
+  GenerationEntry,
   IngressMessage,
   SessionInitEvent,
-  Turn,
+  TranscriptEntry,
   WsEvent,
 } from "./types";
 import type { WsStatus } from "./ws";
@@ -18,7 +18,7 @@ export interface AppState {
   wsOpenedAt: number | null;
   sessionIdentity: SessionInitEvent["data"] | null;
 
-  selTurn: string | null;
+  selectedEntryId: string | null;
   logsCollapsed: boolean;
   searchQuery: string;
   logSrc: "all" | "gateway" | "talker" | "llm_server";
@@ -31,7 +31,7 @@ const initial: AppState = {
   wsStatus: "disconnected",
   wsOpenedAt: null,
   sessionIdentity: null,
-  selTurn: null,
+  selectedEntryId: null,
   logsCollapsed: false,
   searchQuery: "",
   logSrc: "all",
@@ -103,7 +103,7 @@ export const actions = {
       setState({ wsStatus: status });
     }
   },
-  setSelTurn(generation_id: string | null): void { setState({ selTurn: generation_id }); },
+  setSelectedEntryId(key: string | null): void { setState({ selectedEntryId: key }); },
   setLogsCollapsed(v: boolean): void { setState({ logsCollapsed: v }); },
   setSearchQuery(q: string): void { setState({ searchQuery: q }); },
   setLogSrc(src: AppState["logSrc"]): void { setState({ logSrc: src }); },
@@ -117,16 +117,16 @@ export const actions = {
 // (useMemo with `events` as the dep, since the array reference is
 // stable across renders that don't append).
 
-export function selectTurns(events: WsEvent[]): Turn[] {
-  const turns: Turn[] = [];
-  const assistantById = new Map<string, AssistantTurn>();
+export function selectTranscript(events: WsEvent[]): TranscriptEntry[] {
+  const entries: TranscriptEntry[] = [];
+  const assistantById = new Map<string, GenerationEntry>();
 
   for (const ev of events) {
     if (ev.kind === "ws_in") {
       const m = ev.msg;
       switch (m.event_type) {
         case "response_started": {
-          const t: AssistantTurn = {
+          const entry: GenerationEntry = {
             kind: "assistant",
             generation_id: m.data.generation_id,
             started_at: ev.ts,
@@ -134,8 +134,8 @@ export function selectTurns(events: WsEvent[]): Turn[] {
             interrupted: false,
             sentences: [],
           };
-          assistantById.set(m.data.generation_id, t);
-          turns.push(t);
+          assistantById.set(m.data.generation_id, entry);
+          entries.push(entry);
           break;
         }
         case "sentence": {
@@ -150,38 +150,38 @@ export function selectTurns(events: WsEvent[]): Turn[] {
           break;
         }
         case "response_complete": {
-          const t = assistantById.get(m.data.generation_id);
-          if (t) {
-            t.complete_at = ev.ts;
-            t.interrupted = m.data.interrupted;
+          const entry = assistantById.get(m.data.generation_id);
+          if (entry) {
+            entry.complete_at = ev.ts;
+            entry.interrupted = m.data.interrupted;
           }
           break;
         }
         case "user_input": {
-          turns.push({ kind: "user", ts: ev.ts, text: m.data.text, source: "voice" });
+          entries.push({ kind: "user", ts: ev.ts, text: m.data.text, source: "voice" });
           break;
         }
       }
     } else if (ev.kind === "ws_out" && ev.msg.type === "text") {
-      turns.push({ kind: "user", ts: ev.ts, text: ev.msg.content, source: "typed" });
+      entries.push({ kind: "user", ts: ev.ts, text: ev.msg.content, source: "typed" });
     }
   }
 
-  return turns;
+  return entries;
 }
 
 
 
-export function selectStreamingTurn(turns: Turn[]): AssistantTurn | null {
-  for (let i = turns.length - 1; i >= 0; i--) {
-    const t = turns[i];
-    if (t.kind === "assistant" && t.complete_at === null) return t;
+export function selectStreamingGeneration(entries: TranscriptEntry[]): GenerationEntry | null {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (entry.kind === "assistant" && entry.complete_at === null) return entry;
   }
   return null;
 }
 
-export function turnDurationMs(t: AssistantTurn): number | null {
-  return t.complete_at === null ? null : t.complete_at - t.started_at;
+export function generationDurationMs(entry: GenerationEntry): number | null {
+  return entry.complete_at === null ? null : entry.complete_at - entry.started_at;
 }
 
 export function selectWsInCount(events: WsEvent[]): number {

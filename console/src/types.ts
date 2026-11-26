@@ -46,16 +46,16 @@ export type WsEvent =
   | { kind: "ws_in";     ts: number; msg: EgressMessage }
   | { kind: "ws_out";    ts: number; msg: IngressMessage };
 
-// ─── Turn projection (derived) ───────────────────────────────────────
+// ─── Transcript projection (derived) ─────────────────────────────────
 //
-// Computed by `selectTurns()` over the event log; never stored directly.
-// Each `response_started` opens an assistant turn; `sentence`/`emotion`
-// append; `response_complete` closes it. User turns come from
+// Computed by `selectTranscript()` over the event log; never stored directly.
+// Each `response_started` opens a generation entry; `sentence`/`emotion`
+// append; `response_complete` closes it. User input entries come from
 // `user_input` (voice) or `ws_out` text sends (typed prompts).
 
 export type Sentence = { text: string; ts: number };
 
-export type AssistantTurn = {
+export type GenerationEntry = {
   kind: "assistant";
   generation_id: string;
   started_at: number;
@@ -65,14 +65,14 @@ export type AssistantTurn = {
   emotion?: string;
 };
 
-export type UserTurn = {
+export type InputEntry = {
   kind: "user";
   ts: number;
   text: string;
   source: "voice" | "typed";
 };
 
-export type Turn = AssistantTurn | UserTurn;
+export type TranscriptEntry = GenerationEntry | InputEntry;
 
 // ─── Supervisor HTTP types ───────────────────────────────────────────
 //

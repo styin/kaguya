@@ -10,7 +10,7 @@ identity_path  = "../config/IDENTITY.md"
 workspace_root = ".."
 
 [history]
-max_recent_turns = 50
+max_recent_messages = 50
 
 [silence]
 soft_prompt_secs   = 3

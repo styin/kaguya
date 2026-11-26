@@ -125,14 +125,14 @@ pub enum PipelineAction {
         description: String,
     },
 
-    // ── Post-turn ──
+    // ── Post-response ──
     /// Persist a (user, assistant) memory pair via RAG.
     EvaluateAndStoreMemory {
         user_input: String,
         assistant_response: String,
         generation_id: String,
     },
-    /// Push updated persona to Talker if memory changed since last turn.
+    /// Push updated persona to Talker if memory changed since last response.
     UpdatePersonaIfChanged,
     /// Speculatively prefill the Talker KV cache.
     PrefillCache,

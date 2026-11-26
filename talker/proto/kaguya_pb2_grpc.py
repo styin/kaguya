@@ -174,7 +174,7 @@ class TalkerServiceServicer(object):
         raise NotImplementedError('Method not implemented!')
 
     def PrefillCache(self, request, context):
-        """Between-turn operations (unary, no need for bidi)
+        """Between-generation operations (unary, no need for bidi)
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')

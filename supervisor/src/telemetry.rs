@@ -390,7 +390,6 @@ mod tests {
         assert_eq!(serialized["sessionId"], "session");
         assert_eq!(serialized["generationId"], "generation");
         assert!(serialized.get("conversationId").is_none());
-        assert!(serialized.get("turnId").is_none());
         assert_eq!(hub.since(0).len(), 1);
         assert_eq!(rx.recv().await.unwrap().kind, "rag.retrieve.completed");
 

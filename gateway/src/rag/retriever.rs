@@ -16,7 +16,7 @@ pub struct HybridRetriever {
     rrf_k: f64,
     /// Per-result content cap applied after RRF fusion. `None` = unlimited.
     /// The store always holds full content; this only governs what the
-    /// Talker sees per turn.
+    /// Talker sees per generation.
     max_chars_per_result: Option<usize>,
 }
 

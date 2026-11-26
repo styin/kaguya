@@ -2,11 +2,11 @@
 
 **Version:** 0.1.0
 
-**Updated:** 2026-11-01
+**Updated:** 2026-11-27
 
 **Scope:** Existing voice-stack baseline, Gateway refactor, and the next application systems
 
-**Progress evidence:** R1a instance/deployment closure and the fixed-scope protocol cleanup are implemented on `sessions` with focused Windows validation. The R1a review follow-up (single in-process scope, process-boundary checks only, per-user instance locks, `init-instance --dry-run`, `fork-instance`) has Linux validation (§2.3); supported-host/deployment acceptance remains open. `session-2` continues from `sessions` with the Rust Cargo workspace and `kaguya-protocol` crate, and is where R1b is built. The selected R1b generation/session/utterance renames are implemented; the complete naming inventory and acceptance remain open. The generation-correctness step, R1c and the accepted R1d follow-up remain unimplemented.
+**Progress evidence:** R1a instance/deployment closure and the fixed-scope protocol cleanup are implemented on `sessions` with focused Windows validation. The R1a review follow-up (single in-process scope, process-boundary checks only, per-user instance locks, `init-instance --dry-run`, `fork-instance`) has Linux validation (§2.3); supported-host/deployment acceptance remains open. `session-2` continues from `sessions` with the Rust Cargo workspace and `kaguya-protocol` crate, and hosts R1b. R1b's pure `turn*` naming refactor (deprecating conversational "turn", retiring `TurnDetector`/`max_recent_turns`/`TurnsPanel`) is implemented on `session-2` with Windows validation; the post-R1b Supervisor wire `snake_case` cleanup, the generation-correctness step, R1c (SQLite `event_records`/`generation_triggers`/`memory_sources` + provenance contract), and R1d remain unimplemented.
 
 ## 0. How to Use This Plan
 
@@ -44,7 +44,7 @@ contract and identifies the deferred R7 surfaces.
 Preserve these constraints throughout the work:
 
 - Bind a durable `InstanceId` to service configuration and select one default `SessionId` for its continuous conversation. Keep the identities distinct; ordinary configuration edits and process restarts preserve both. Additional sessions remain future work.
-- Keep instance, session, generation, conversational turn, tool request, application task, Reasoner run, backend session, workspace, and sandbox-allocation identities distinct. Cancellation tokens are control objects, not durable identities.
+- Keep instance, session, input, generation, tool request, tool result, application task, Reasoner run, Reasoner event, silence trigger, backend session, workspace, and sandbox-allocation identities distinct. Conversational "turn" is deprecated (no `TurnId`). Cancellation tokens are control objects, not durable identities.
 - Keep authoritative history separate from derived RAG memories.
 - Keep logical workspace association separate from cwd, checkout materialization, access policy, runtime allocation, and file deletion.
 - Keep provider identity, capability identity, and process identity separate. One process/provider may supply several capabilities.
@@ -62,7 +62,7 @@ passed all acceptance tests. Remaining work is assigned to the active stages.
 | --- | --- | --- |
 | M0 — Scaffolding/proto | Rust/Python components, Console, canonical schema, generators and CI exist | Contract updates and fresh checks as each new system lands |
 | M1 — Gateway | Pipeline, in-memory history, persona/RAG, clients, and R1a durable instance/session identity exist | Durable transcript/recovery remains R1c; policy/task/workspace/binding remains R2–R5 |
-| M2 — Listener | Raw audio ingress, PCM/Opus handling, STT and turn detection exist | R7/R8 voice-path and cross-platform validation |
+| M2 — Listener | Raw audio ingress, PCM/Opus handling, STT and endpointing exist | R7/R8 voice-path and cross-platform validation |
 | M3 — Talker | Converse, inline barge-in, prompt formatting, LLM client, sentence/tag processing and local TTS exist | R7 browser TTS egress; R8 behavioral validation |
 | M4 — Toolkit | Rust Gateway registry/filesystem tools and Supervisor `sandbox_exec` exist | R2/R4/R5 policy and workspace binding; future tool inventory remains open |
 | M5 — Reasoner | Gateway client and protocol contract exist; Reasoner service is unimplemented | R6, after R1–R5 |
@@ -81,10 +81,10 @@ passed all acceptance tests. Remaining work is assigned to the active stages.
 - [x] Supervisor owns configured process launch/restart/termination and exposes process status, logs, resource samples and telemetry. Sources: [Supervisor](../supervisor/src/), [runtime configuration](../config/kaguya.runtime.toml).
 - [x] Supervisor sandbox acquire/execute/release and native, Docker, Bubblewrap and feature-gated Windows Job Object backends exist. Their isolation guarantees differ. Sources: [sandbox](../supervisor/src/sandbox/), [contract tests](../supervisor/tests/sandbox_backend_contract.rs).
 - [x] Gateway registers `list_files`, `read_file`, `write_file`, and conditionally `sandbox_exec`. File tools use Gateway's configured root; sandbox execution uses Supervisor scratch/container storage, not yet a shared logical-workspace binding. Sources: [tools](../gateway/src/tools.rs), [sandbox client](../gateway/src/sandbox/mod.rs).
-- [x] Listener implements STT/VAD integration, thread-safe turn detection and a raw length-prefixed TCP audio server; Talker implements Converse, PrefillCache, UpdatePersona, inline BargeInAck and local TTS. Sources: [voice](../talker/voice/), [inference](../talker/inference/), [server](../talker/server.py).
+- [x] Listener implements STT/VAD integration, thread-safe endpointing and a raw length-prefixed TCP audio server; Talker implements Converse, PrefillCache, UpdatePersona, inline BargeInAck and local TTS. Sources: [voice](../talker/voice/), [inference](../talker/inference/), [server](../talker/server.py).
 - [x] Gateway tracks active Reasoner requests and cancellation in its client. Unavailability emits a scoped task error; it does not simulate progress or completion. Source: [Reasoner client](../gateway/src/clients/reasoner.rs).
-- [x] Console implements text input, streamed turn views, connection state, microphone capture components, process/app controls, and log snapshot/SSE display. Browser state is ephemeral; browser TTS transport remains deferred. Sources: [Console application](../console/src/App.tsx), [regions](../console/src/regions/), [store](../console/src/store.ts), [Supervisor proxy](../console/server/plugin.ts).
-- [x] Focused pipeline, reconnect/lifecycle, sandbox, prompt, sentence, turn-threading and gRPC-handshake tests and cross-platform CI definitions exist. Sources: [CI](../.github/workflows/ci.yml), [Talker tests](../talker/tests/), [Supervisor tests](../supervisor/tests/).
+- [x] Console implements text input, streamed transcript views, connection state, microphone capture components, process/app controls, and log snapshot/SSE display. Browser state is ephemeral; browser TTS transport remains deferred. Sources: [Console application](../console/src/App.tsx), [regions](../console/src/regions/), [store](../console/src/store.ts), [Supervisor proxy](../console/server/plugin.ts).
+- [x] Focused pipeline, reconnect/lifecycle, sandbox, prompt, sentence, endpointing-threading and gRPC-handshake tests and cross-platform CI definitions exist. Sources: [CI](../.github/workflows/ci.yml), [Talker tests](../talker/tests/), [Supervisor tests](../supervisor/tests/).
 
 ### 2.2 Known Gaps Carried Forward
 
@@ -139,6 +139,22 @@ After the Cargo workspace refactor (2026-10-31, Linux): `kaguya-protocol` 1 test
 6 CLI, `dev-console` 122 + 6 + 1; Supervisor 36 library and 3 + 3 + 11
 integration tests with `--test-threads=1`; `cargo fmt --all --check`.
 
+R1b naming refactor (2026-11-27, Windows):
+
+| Component | Result |
+| --- | --- |
+| Protocol | `kaguya-protocol`: 1 test; `cargo fmt --all --check` |
+| Gateway | 120 library + 6 CLI tests; `dev-console`: 122 library + 6 CLI + 1 `runtime_status` contract test; `cargo doc -p kaguya-gateway --no-deps` with broken intra-doc links denied |
+| Supervisor | 52 tests (38 library + 3 binary + 2 contract + 9 native); `sandbox-jobobject`: 55 tests (40 library + 3 binary + 3 contract + 9 native) with `--test-threads=1` |
+| Talker | 245 pytest tests; `mypy` on 14 source files; `ruff 0.16.6` lint/format on 28 files |
+| Console | 21 tests (`node --test`), `tsc -b` typecheck, Vite production build |
+| Contracts/tooling | `talker/scripts/gen_proto.py` stub regeneration, `buf lint proto/`, `git diff --check` |
+
+Bubblewrap (Linux-only) and live voice/GPU/browser paths were not exercised in
+this Windows run; `buf format --diff --exit-code` on Windows hits CRLF line-ending
+differences from `core.autocrlf = true` (formatting verified visually on the
+1-line comment edit in `proto/kaguya/v1/kaguya.proto`).
+
 These checks do not establish live
 voice/GPU/browser acceptance, cross-host Windows/macOS/Linux operation, or
 completion of the deferred R1-R8 systems. The audit removed compatibility
@@ -150,7 +166,7 @@ stages below.
 | Stage | Focus | Main prerequisites | Status |
 | --- | --- | --- | --- |
 | R0 | Structural extraction and documentation alignment | Existing baseline | Complete for this extraction; Windows checks passed; R8 responsiveness/live/cross-host acceptance remains open |
-| R1 | Instance/session identity; generation semantics; persistence; configuration foundation | R0 | R1a implementation with Windows and Linux checks present; R1a host/deployment acceptance and R1b → generation correctness → R1c → R1d remain |
+| R1 | Instance/session identity; `turn*` deprecation; generation correctness; persistence & provenance; configuration foundation | R0 | R1a implemented; R1b pure naming refactor implemented on `session-2`; R1a host/deployment acceptance and post-R1b wire `snake_case` cleanup → generation correctness → R1c → R1d remain |
 | R2 | Policy management | R1 identity and R1d deployment policy foundation | Pending |
 | R3 | Task management and lifecycle | R1; R2 approval semantics | Volatile delegation precursor only |
 | R4 | Workspace management and lifecycle | R1/R3 association contracts | Configured-root precursor only |
@@ -183,7 +199,7 @@ record any remaining P0 responsiveness gap for R8. Do not mark the extraction
 complete solely because the files moved.
 
 **R8 follow-up:** The loop still awaits retrieval and history access,
-then sequential action execution including provider calls and post-turn work.
+then sequential action execution including provider calls and post-response work.
 P0 itself awaits Reasoner cancellation, Talker barge-in or lifecycle shutdown.
 Biased selection cannot interrupt a selected branch's await. R8 must establish
 and verify the scheduling/cancellation design for responsive control under slow
@@ -192,9 +208,9 @@ work.
 ### R1 — Session: Identity and Persistence
 
 **Guiding checklist:** Each checkbox groups changes that must land together.
-The accepted order is R1a → R1b → generation correctness → R1c → R1d → R2.
-Complete the dedicated R1b refactor before R1c commits history-schema semantics. R1d handles broader
-deployment consolidation without expanding R1b's semantic refactor.
+The accepted order is R1a → R1b (pure naming refactor + separate `SOUL.md` commit) → standalone Supervisor wire `snake_case` cleanup → generation correctness → R1c (SQLite `event_records` + `generation_triggers` + `memory_sources` + provenance contract) → R1d → R2.
+Zero intermediate in-memory `EventRecord` stores or provenance shims are built between R1b and R1c. R1d handles broader
+deployment consolidation without expanding earlier scope.
 
 #### R1a — Instance Lifecycle, Deployment Selection, and Binding
 
@@ -212,28 +228,30 @@ deployment consolidation without expanding R1b's semantic refactor.
 R1a's selected schema, CLI handoff, storage/binding semantics, diagnostic limits,
 and follow-ups are recorded in [instance lifecycle and deployment selection](r1a-identity.md).
 
-#### R1b — Semantic Refactor of `turn*` (dedicated session)
+#### R1b — Deprecate `turn*` Vocabulary (Pure Naming Refactor)
 
-- [ ] **Complete inventory + naming map:** Classify every remaining `turn*` field, type, function, history/configuration counter, event, and test by actual meaning. The October 23 cleanup uses `generation_id` for one Talker dispatch, `last_user_generation_id` for the latest user-intent generation, `SessionState` for session-wide state, and `utterance_epoch` for Listener's local reset counter. Message-count history limits (including `max_recent_turns`) and the broader UI/config vocabulary still need deliberate reconciliation. Reserve conversational `TurnId` for a separately defined interaction lifecycle; no blanket rename.
-- [ ] **Coordinated refactor:** Apply the naming map through Gateway, Talker/Listener, protobuf/stubs, Console, telemetry, RAG source references, tests, and docs. Preserve existing IDs, dispatch boundaries, scheduling, interruption, and history behavior; update all wire and stored-field consumers together without compatibility shims. Keep behavioral bug fixes separate from this refactor.
-- [ ] **Acceptance:** Review the semantic mapping and call-site changes, run affected behavior tests and frontend checks, regenerate stubs with `make proto`, and run `buf lint proto/` and relevant cross-component checks. Prove representative user, tool-continuation, Reasoner, silence, and barge-in paths retain their behavior.
+Conversational "turn" is deprecated (no `TurnId` or turn lifecycle): Kaguya is one continuous, event-driven conversation. Provenance (`parent_id`, `generation_triggers`, Gateway-minted prefixed UUIDv7 IDs, and dropping Talker-minted request/task IDs) lands directly with R1c's SQLite store so no intermediate in-memory provenance layer is introduced.
+
+- [x] **Complete inventory + naming map:** Classified every `turn*` identifier, type, config key, file, comment, and doc by actual meaning: `Endpointer` (`voice/endpointing.py`) for Listener end-of-speech segmentation, `max_recent_messages` / `History.messages` for message-count windows, `TranscriptPanel` / `TranscriptEntry` (`GenerationEntry | InputEntry`) for Console views, and `"post-response"` / `"between generations"` / `"per generation"` across Gateway/Talker/specs. Keep external literature terms in `REFERENCES.md` mapped to `"endpointing"`.
+- [x] **Coordinated refactor:** Applied the naming map across Gateway, Talker/Listener, protobuf comments/stubs, Console, Supervisor tests (removing obsolete `turnId` assertions), tests, and specs/docs without wire schema or behavior changes. Prompt wording in `config/SOUL.md` lands in its own isolated commit.
+- [ ] **Acceptance:** Review the naming map and diffs, verify all Rust/Python/Console/buf checks pass (recorded in §2.3), and verify zero stray internal `turn*` symbols remain before proceeding to the standalone Supervisor HTTP/telemetry `snake_case` cleanup and Generation Correctness.
 
 #### Generation Correctness (before R1c)
 
-A standalone behavior change after R1b's rename and before R1c defines how
+A standalone behavior change after R1b's rename (and the post-R1b Supervisor wire `snake_case` cleanup) and before R1c defines how
 generations are stored. R1b keeps behavior unchanged, and R1c needs a reliable
 current generation. Approved by the owner on 2026-10-30.
 
-- [ ] **Stale output:** Track the active generation in `SessionState`; drop any `TalkerOutput` whose `generation_id` is not the active one, so a late `ResponseComplete` or `Sentence` from a superseded generation cannot cancel or pollute the current one.
+- [ ] **Stale output:** Track the active generation (`active_generation_id`) in `SessionState`; drop any `TalkerOutput` whose `generation_id` is not the active one, so a late `ResponseComplete` or `Sentence` from a superseded generation cannot cancel or pollute the current one. Emit targeted `BargeIn { generation_id }` only when a generation is active.
 - [ ] **One active Converse:** Define and enforce in Talker that a new `Converse` preempts the active one, so an older stream cannot keep speaking after the shared speaker resets.
-- [ ] **Generation ID contract:** Document `generation_id` as an opaque, non-empty string; do not add format validation.
+- [ ] **Generation ID contract:** Document `generation_id` as an opaque, non-empty string; do not add format validation (Gateway mints prefixed UUIDv7 IDs in R1c, and receivers never parse prefixes).
 - [ ] **Acceptance:** Test a stale `ResponseComplete` after a new dispatch, overlapping `Converse` calls, and the user, tool-continuation, Reasoner, silence and barge-in paths.
 
-#### R1c — History Persistence, Context and Recovery (following session)
+#### R1c — History Persistence, Provenance, Context and Recovery
 
-- [ ] **Schema + write boundary + ownership:** Add versioned authoritative history to `kaguya.db` using resolved instance/session ownership and R1b's correlation semantics. Define ordering, storage failures, incomplete generations, and confirmed-spoken partials; persist input independently of Talker readiness. Keep derived RAG memory distinct.
-- [ ] **Context + retention:** Separate bounded prompt selection from retained source history; share authoritative history/memory across Talker and Reasoner with role-specific prompts/projections. Define compaction and deletion propagation, preserving source links. A fresh task working context must not replace instance/session/task identity; resumable context branches and LLM summarization remain explicit design choices.
-- [ ] **Recovery + Console + acceptance:** Implement snapshot/cursor replay and deduplication together. Test restart, reconnect, duplicate delivery, unavailable Talker, storage failure, interrupted output, ownership separation, and prompt trimming without transcript loss. Replay must not blindly repeat external effects.
+- [ ] **Schema + provenance + ownership:** Delete in-memory `History` and replace once with SQLite `event_records`, `generation_triggers` (`trigger` relation: 1 trigger per generation in R1c, 1..N ready for #83 with zero migration), and `memory_sources` in `kaguya.db` (WAL mode, `PRAGMA foreign_keys = ON`, `:memory:` in unit tests). Gateway mints all record IDs (`inp_`, `gen_`, `req_`, `res_`, `tsk_`, `rev_`, `sil_` prefixed UUIDv7); drop Talker-minted `ToolRequest.request_id` and `DelegateRequest.task_id`; add `generation_id` to `DispatchTool`/`StartReasoner`/`ActiveTask`; replace `last_user_generation_id` and positional RAG pairing with trigger-based attribution; keep `GenerationStart` lean (`generation_id` as join key); persist input independently of Talker readiness (`deleted_at_ms` soft delete, `outcome` nullable while in-flight). Keep derived RAG memory distinct from `event_records`.
+- [ ] **Context + retention:** Separate bounded prompt selection (`max_recent_messages` / `compaction_summary`) from retained source history; share authoritative history/memory across Talker and Reasoner with role-specific prompts/projections. Define compaction and deletion propagation, preserving source links. A fresh task working context must not replace instance/session/task identity; resumable context branches and LLM summarization remain explicit design choices.
+- [ ] **Recovery + Console + telemetry + acceptance:** Implement snapshot/cursor replay (`event_records.seq`) and deduplication together. Console renders user rows from server-echoed `user_input { seq, input_id, text, channel }` and displays `response_started.triggered_by`; add `input_id`/`task_id` to `snake_case` Supervisor telemetry. Test restart, reconnect, duplicate delivery, unavailable Talker, storage failure, interrupted output, ownership separation, and prompt trimming without transcript loss. Replay must not blindly repeat external effects.
 - [ ] **Identity-write durability prerequisite:** Before accepting valuable persistent history, implement safe identity-file publication and deterministic recovery from interrupted init/fork, with focused failure tests. Preserve local manifest/data consistency, fail closed, and never mint replacement IDs as error recovery. Whole-instance backup/export is tracked in R8.
 
 #### R1d — Service Configuration Resolution in the Launcher
@@ -265,8 +283,7 @@ replacement. Resolver ownership is settled. Live reconfiguration, profile
 inheritance, provider frameworks, and moving every tuning value into the root
 are not implicitly included.
 
-**[OPEN]:** The complete semantic naming map (R1b), and history schema,
-retention and compaction choices (R1c). Resolve each before dependent work.
+**[OPEN]:** History retention, summarization/compaction choices, and R1c payload details (tracked in the R1b/R1c audit backlog). Resolve each before dependent work.
 
 ### R2 — Policy Management
 
@@ -299,7 +316,7 @@ Supervisor process, or Tokio task.
 jobs), task state transitions, concurrency, retry/resume semantics and durable
 recovery. A failed connection is not automatically a completed or failed task.
 
-- [ ] Define task identity and links to session, initiating turn/request, workspace association and eventual execution binding.
+- [ ] Define task identity and links to session, initiating generation/request, workspace association and eventual execution binding.
 - [ ] **Task + Reasoner runs (one coordinated checkpoint):** Allow multiple concurrent or sequential Reasoner runs under one `TaskId`. Give each delegation attempt a distinct `ReasonerRunId`; retain both IDs through dispatch, progress, results, cancellation and persistence. Replace the current task-keyed active-delegation map so one run cannot overwrite or remove a sibling. A retry creates a new run under the same task; provider/process identity remains separate.
 - [ ] Define the lifecycle/state machine, terminal outcomes and cancellation/approval transitions.
 - [ ] Define task-result aggregation and completion rules across runs, including partial failure and run-only versus whole-task cancellation. Validate sibling-run independence with fake backends in R3 and real adapters in R6; one run completing must not implicitly complete the objective.
@@ -396,24 +413,24 @@ provider substitution without adding provider-name branches to the pipeline.
 **Goal:** Extend the existing Console into a usable interface for the new systems,
 with accurate backend state and a complete voice path.
 
-**Existing substrate:** React/Vite regions, event-derived turn views, WebSocket
+**Existing substrate:** React/Vite regions, event-derived transcript views, WebSocket
 reconnect, process controls and log streaming. Retain these where useful.
 
-- [ ] Render authoritative session identity and durable history; resume after browser reload/reconnect without fabricated IDs, duplicated turns or dependence on an ephemeral event ring.
+- [ ] Render authoritative session identity and durable history; resume after browser reload/reconnect without fabricated IDs, duplicated entries or dependence on an ephemeral event ring.
 - [ ] Add task status/progress/results and task-specific cancellation, clearly distinguished from process controls and application shutdown.
 - [ ] Add workspace association/status controls and lifecycle operations supported by R4.
 - [ ] Add effective-policy visibility and approval interaction, including pending/expired/cancelled requests and backend-confirmed outcomes.
 - [ ] Expose provider readiness, execution-binding state and relevant errors; keep credentials and backend implementation details out of ordinary user flows.
 - [ ] Complete Talker TTS audio transport to Gateway and browser playback. Preserve raw-byte transport and Gateway's no-decoding invariant; align PCM/Opus contracts explicitly.
 - [ ] Validate microphone input, playback, interruption/muting and codec/sample-rate configuration across the complete path. Resolve open-mic/PTT behavior before adding a PTT control.
-- [ ] Connect useful Supervisor telemetry/metrics and correlation to the existing inspector/log views; retain observable task/turn identity across reconnects.
+- [ ] Connect useful Supervisor telemetry/metrics and correlation to the existing inspector/log views; retain observable task/generation identity across reconnects.
 - [ ] Handle rejected/failed control requests and stale/disconnected process data visibly; derive source filters from actual runtime sources where appropriate.
 - [ ] Update `console/README.md`, endpoint spec and message types to match the actual React regions, Rust Supervisor/proxy ownership and new APIs.
 - [ ] Complete layout, keyboard/accessibility, loading/empty/error states and browser-level interaction verification; add meaningful UI/protocol tests and Console CI coverage.
 
 **Acceptance:** Through Console, resume a session, associate a workspace, inspect
 policy, approve/deny a request, observe/cancel a real task, inspect results and
-recover from disconnection. Demonstrate a full browser voice turn and barge-in
+recover from disconnection. Demonstrate a full browser voice exchange and barge-in
 with live dependencies; component presence alone is insufficient.
 
 ### R8 — Integration, Remaining Contracts and Release Validation
@@ -424,7 +441,7 @@ requirements instead of declaring them complete from unit tests alone.
 - [ ] Resolve long-running awaits/control scheduling so P0 stop remains responsive during slow retrieval, provider calls and task work; measure and document the required budget before asserting a guarantee.
 - [ ] Implement aggregate context-size accounting and a clear oversize response policy. Validate history, memory export, retrieval, tool results and metadata together; make the limit configurable.
 - [ ] Review the inherited 3.5 MiB guard proposal against actual transport/model constraints and record rationale before adopting a default. Do not assume retrieval entries are capped at 200 characters.
-- [ ] Verify full text/voice turns, inline interruption accounting, idle barge-in, tool-result continuation and the configured silence cascade.
+- [ ] Verify full text/voice exchanges, inline interruption accounting, idle barge-in, tool-result continuation and the configured silence cascade.
 - [ ] Verify RAG ingestion eligibility, retrieval, memory export, persona refresh and prefix prefill; measure prefill benefit rather than assuming it.
 - [ ] Verify session/task recovery across browser reconnect, Gateway restart, Supervisor restart, unavailable provider and failed persistence.
 - [ ] Build backup/export/restore and consistent whole-instance snapshot tooling, with broader disk/power/process-failure scenarios and operational recovery procedures. Preserve R1c's earlier focused identity-publication/recovery prerequisite; optimize performance only against observed requirements or measurements.
@@ -479,7 +496,7 @@ Deferred unless explicitly brought into scope:
 
 - OpenPod integration and ambient host telemetry.
 - Incremental partial-transcript prefill, speculative decoding and two-stage barge-in.
-- A chosen dedicated vector database, model fine-tuning, custom TTS voices, learned turn detection and speaker diarization.
+- A chosen dedicated vector database, model fine-tuning, custom TTS voices, learned endpointing (turn detection) and speaker diarization.
 - Large-registry tool search and programmatic multi-tool scripting.
 - General dynamic plugin discovery, hot-swapping and an everything-is-a-plugin runtime.
 - Multi-user hosting and additional remote-workspace materialization modes beyond the initial R4/R5 scope.

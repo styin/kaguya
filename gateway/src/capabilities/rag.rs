@@ -21,7 +21,7 @@ pub trait RagCapability: Send + Sync {
     /// Retrieve memories relevant to a user query.
     async fn retrieve(&self, query: &str) -> Vec<proto::RetrievalResult>;
 
-    /// Post-turn memory evaluation. Decide what to extract and persist
+    /// Post-response memory evaluation. Decide what to extract and persist
     /// from the (user, assistant) exchange.
     async fn evaluate_and_store(
         &self,

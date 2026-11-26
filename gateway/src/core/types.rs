@@ -82,7 +82,7 @@ pub struct MetadataEvent {
 /// with the assistant response into a memory.
 ///
 /// Tool-result, reasoner-narration, reasoner-result, and silence-triggered
-/// rounds all run on top of an *older* user turn — `last_user_input()`
+/// rounds all run on top of an *older* user input — `last_user_input()`
 /// would return that older text and pair it with assistant text that's
 /// actually responding to the tool/reasoner/silence cue, fabricating a
 /// memory pair that misattributes both sides.
@@ -104,7 +104,7 @@ pub enum DispatchKind {
 }
 
 impl DispatchKind {
-    /// Should the post-turn RAG memory write run for this dispatch kind?
+    /// Should the post-response RAG memory write run for this dispatch kind?
     /// Only `UserIntent` rounds carry a fresh (user, assistant) pair that
     /// makes sense to persist as a memory.
     pub fn should_persist_memory(self) -> bool {
@@ -125,7 +125,7 @@ mod tests {
 
     #[test]
     fn non_user_dispatch_kinds_do_not_persist_memory() {
-        // Each of these rounds runs on top of an older user turn — pairing
+        // Each of these rounds runs on top of an older user input — pairing
         // `last_user_input()` with the assistant text would produce a
         // fabricated Q/A memory misattributed to the wrong question.
         assert!(!DispatchKind::ToolResult.should_persist_memory());

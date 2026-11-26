@@ -171,7 +171,7 @@ impl<'a> ActionExecutor<'a> {
                     .await;
             }
 
-            // ── Post-turn ──
+            // ── Post-response ──
             PipelineAction::EvaluateAndStoreMemory {
                 user_input,
                 assistant_response,

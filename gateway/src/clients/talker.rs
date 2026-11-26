@@ -340,7 +340,7 @@ impl TalkerClient {
         }
     }
 
-    /// Hint the Talker to prefill its KV cache for the next turn.
+    /// Hint the Talker to prefill its KV cache for the next generation.
     pub async fn prefill_cache(&self, context: proto::PromptContext) {
         let Some(mut client) = self.inner.read().await.clone() else {
             return;

@@ -526,7 +526,6 @@ mod tests {
         assert_eq!(event["sessionId"], session_id);
         assert_eq!(event["generationId"], "generation");
         assert!(event.get("conversationId").is_none());
-        assert!(event.get("turnId").is_none());
         assert_eq!(event["id"], 1);
 
         let events: serde_json::Value = client

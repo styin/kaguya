@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { Turn } from "../../types";
+import type { TranscriptEntry } from "../../types";
 
 // Visible window width in ms (right edge = NOW, left edge = NOW - WINDOW).
 // Blocks beyond the left edge scroll off and are dropped.
@@ -11,16 +11,16 @@ const LANES = [
 ] as const;
 
 /**
- * Timeline strip — User and Talker activity atop the turns panel.
+ * Timeline strip — User and Talker activity atop the transcript panel.
  * Axis row labels NOW on the right, dropping back by quarters of the
  * visible window. Both lanes derive from the event log.
  */
 export function TimelineStrip({
-  turns,
+  entries,
   onSelect,
   selectedKey,
 }: {
-  turns: Turn[];
+  entries: TranscriptEntry[];
   onSelect: (key: string | null) => void;
   selectedKey: string | null;
 }) {
@@ -44,41 +44,41 @@ export function TimelineStrip({
             <span className="lane-gutter">{L.label}</span>
             <div className="net-track">
               {L.id === "user" &&
-                turns
-                  .filter((t) => t.kind === "user")
-                  .map((t, i) =>
-                    t.kind === "user" ? (
+                entries
+                  .filter((e) => e.kind === "user")
+                  .map((e, i) =>
+                    e.kind === "user" ? (
                       <Block
                         key={`u${i}`}
                         kind="user"
-                        startMs={t.ts}
-                        endMs={t.ts + 600}
+                        startMs={e.ts}
+                        endMs={e.ts + 600}
                         now={now}
-                        selected={selectedKey === `user:${t.ts}`}
-                        onClick={() => onSelect(`user:${t.ts}`)}
+                        selected={selectedKey === `user:${e.ts}`}
+                        onClick={() => onSelect(`user:${e.ts}`)}
                       />
                     ) : null,
                   )}
               {L.id === "talker" &&
-                turns
-                  .filter((t) => t.kind === "assistant")
-                  .map((t, i) =>
-                    t.kind === "assistant" ? (
+                entries
+                  .filter((e) => e.kind === "assistant")
+                  .map((e, i) =>
+                    e.kind === "assistant" ? (
                       <Block
                         key={`a${i}`}
                         kind={
-                          t.complete_at === null
+                          e.complete_at === null
                             ? "talker live"
-                            : t.interrupted
+                            : e.interrupted
                               ? "interrupted"
                               : "talker"
                         }
-                        startMs={t.started_at}
-                        endMs={t.complete_at ?? now}
+                        startMs={e.started_at}
+                        endMs={e.complete_at ?? now}
                         now={now}
-                        selected={selectedKey === `assistant:${t.generation_id}`}
-                        label={t.generation_id.slice(0, 8)}
-                        onClick={() => onSelect(`assistant:${t.generation_id}`)}
+                        selected={selectedKey === `assistant:${e.generation_id}`}
+                        label={e.generation_id.slice(0, 8)}
+                        onClick={() => onSelect(`assistant:${e.generation_id}`)}
                       />
                     ) : null,
                   )}

@@ -21,8 +21,8 @@ process does not multiplex instances or sessions.
 - **voice/listener.py** — Two roles in one module:
   - `ListenerServiceImpl`: gRPC server (Gateway dials us) — yields ASR events.
   - `Listener`: owns RealtimeSTT, a raw TCP socket on `:50056` for incoming
-    audio frames, the turn detector, and the event queue feeding the gRPC.
-- **voice/turn_detector.py** — Rule-based end-of-turn detection (Phase 1; see
+    audio frames, the endpointer, and the event queue feeding the gRPC.
+- **voice/endpointing.py** — Rule-based utterance endpointing (Phase 1; see
   REF-004 for the planned Phase 2 learned model).
 - **voice/speaker.py** — Spoken text → Kokoro TTS → audio out. Barge-in
   accounting acknowledges only completed playback batches; the interrupted

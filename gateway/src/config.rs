@@ -193,7 +193,7 @@ pub struct FilesConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct HistoryConfig {
-    pub max_recent_turns: usize,
+    pub max_recent_messages: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -228,7 +228,7 @@ pub struct RagConfig {
     pub max_storage_chars: Option<usize>,
     /// Per-RetrievalResult.content cap injected into the talker prompt.
     /// `None` = unlimited (let the model's context budget govern). Set to
-    /// bound per-turn prompt cost when many retrievals fire.
+    /// bound per-generation prompt cost when many retrievals fire.
     #[serde(default)]
     pub max_chars_per_result: Option<usize>,
     /// Per-row cap on the "Recent Context" section of the exported
@@ -373,7 +373,7 @@ impl Default for GatewayConfig {
                 workspace_root: ".".into(),
             },
             history: HistoryConfig {
-                max_recent_turns: 50,
+                max_recent_messages: 50,
             },
             silence: SilenceConfig {
                 soft_prompt_secs: 3,
@@ -478,7 +478,7 @@ mod tests {
             workspace_root = "."
 
             [history]
-            max_recent_turns = 50
+            max_recent_messages = 50
 
             [silence]
             soft_prompt_secs = 3

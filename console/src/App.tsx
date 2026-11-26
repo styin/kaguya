@@ -3,7 +3,7 @@ import { createWsClient } from "./ws";
 import { startCapture, type CaptureHandle } from "./audio/capture";
 import type { EgressMessage, IngressMessage } from "./types";
 import { actions, useStore } from "./store";
-import { TurnsPanel } from "./regions/TurnsPanel/TurnsPanel";
+import { TranscriptPanel } from "./regions/TranscriptPanel/TranscriptPanel";
 import { Inspector } from "./regions/Inspector/Inspector";
 import { LeftRail } from "./regions/LeftRail/LeftRail";
 import { TopBar } from "./regions/TopBar/TopBar";
@@ -71,8 +71,8 @@ export default function App() {
       <aside className="region-leftrail">
         <LeftRail />
       </aside>
-      <main className="region-turns">
-        <TurnsPanel />
+      <main className="region-transcript">
+        <TranscriptPanel />
       </main>
       <aside className="region-inspector">
         <Inspector />

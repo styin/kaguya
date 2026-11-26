@@ -1,19 +1,19 @@
-import type { AssistantTurn } from "../../types";
-import { turnBody } from "../TurnsPanel/TurnRow";
+import type { GenerationEntry } from "../../types";
+import { entryBody } from "../TranscriptPanel/TranscriptRow";
 
 /**
- * Live monitor: streaming-turn card. Renders the in-flight or most-recent
- * assistant turn. While streaming, the body text pulses and a skel-row
+ * Live monitor: streaming-generation card. Renders the in-flight or most-recent
+ * assistant generation. While streaming, the body text pulses and a skel-row
  * appears below to indicate more sentences are inbound.
  */
 export function LiveMonitor({
   streaming,
   latest,
 }: {
-  streaming: AssistantTurn | null;
-  latest: AssistantTurn | null;
+  streaming: GenerationEntry | null;
+  latest: GenerationEntry | null;
 }) {
-  const turn = streaming ?? latest;
+  const entry = streaming ?? latest;
   const isStreaming = streaming !== null;
 
   return (
@@ -24,15 +24,15 @@ export function LiveMonitor({
             {isStreaming ? "streaming" : "latest"}
           </span>
         </div>
-        {turn ? (
+        {entry ? (
           <>
             <div className={"live-body" + (isStreaming ? " streaming" : "")}>
-              {turnBody(turn) || (isStreaming ? "…" : "")}
+              {entryBody(entry) || (isStreaming ? "…" : "")}
             </div>
             {isStreaming && <div className="skel-row" style={{ width: "60%" }} />}
           </>
         ) : (
-          <div className="inspector-empty">no turns yet</div>
+          <div className="inspector-empty">no responses yet</div>
         )}
       </div>
     </div>

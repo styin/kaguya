@@ -123,11 +123,11 @@ The Console uses React with a small external store in `console/src/store.ts`.
 Semantic state derives from a capped WebSocket event log. Microphone audio
 bypasses that log. Session identity is stored separately from capped event history.
 
-Rows are labelled "turns" in the UI. Assistant rows represent individual Talker
+Rows are labelled as entries in the Transcript UI. Assistant rows represent individual Talker
 generations, while user rows represent voice transcripts or typed input. These
-rows do not define a durable conversational-turn model.
+rows do not define a durable turn model (conversational "turn" is deprecated).
 
-The current regions are TopBar, LeftRail, TurnsPanel, Inspector and LogsPanel.
+The current regions are TopBar, LeftRail, TranscriptPanel, Inspector and LogsPanel.
 They display connection state, generation transcripts, microphone activity,
 process controls, and captured stdout/stderr. Tool and Reasoner views are deferred. Log-level filtering parses text and is best effort; log
 entries do not currently have an authoritative structured level field.

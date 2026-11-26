@@ -221,8 +221,8 @@ are separate (REF-010); retrieval/export caps are optional. There is no universa
 ### 4.2 History and Durable Session State
 
 **Current:** [History](../gateway/src/core/history.rs) stores recent
-`ChatMessage` values in memory and discards older entries. Despite the
-`max_recent_turns` setting name, selection/truncation counts messages, not
+`ChatMessage` values in memory and discards older entries. The
+`max_recent_messages` setting counts individual messages, not
 complete user/assistant exchanges. There is no summary, durable transcript or
 restart reload. R1a loads the persisted `default_session_id` from the required
 instance manifest. The field remains unchanged; the runtime pair is represented
@@ -298,8 +298,8 @@ complete prompt/generation request fits transport or model limits.
 Each `Converse` RPC begins with one `GenerationStart` containing the fixed
 `SessionRef`, a fresh `generation_id`, timestamp, prompt snapshot, and exactly
 one trigger. User input, tool continuation, Reasoner progress/result, and silence
-retain their existing dispatch boundaries. There is no separately introduced
-conversational `TurnId`.
+retain their existing dispatch boundaries. Kaguya deprecates the conversational
+"turn" concept; there is no `TurnId` or turn lifecycle.
 
 The interruption message is scoped `TalkerInput.barge_in`, with
 `TalkerOutput.barge_in_ack` carrying `spoken_text` and `unspoken_text`.
@@ -468,7 +468,7 @@ Console → Gateway /ws:
   binary audio → Listener audio connection
 
 Gateway → Console /ws:
-  JSON semantic metadata → turn display
+  JSON semantic metadata → transcript display
   no binary audio egress; Talker plays speech on its own host
 
 Console → Supervisor HTTP/SSE:
@@ -503,7 +503,7 @@ There is no outbound audio channel or browser playback implementation.
 **Target (R7):** Transport Talker speech to the endpoint through Gateway without
 decoding it there; agree codec/sample-rate and playback/interruption behavior.
 Keep semantic metadata independent of audio-frame transport. Verify how queued
-audio is stopped and how playback completion relates to turn/history events.
+audio is stopped and how playback completion relates to generation/history events.
 
 ## 13. Talker Egress — What Gateway Receives
 

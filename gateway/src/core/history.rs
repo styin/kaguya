@@ -1,6 +1,6 @@
 //! Conversation History Management
 //!
-//! In-memory storage of recent conversation turns, including user inputs, assistant responses, and tool results.
+//! In-memory storage of recent conversation messages, including user inputs, assistant responses, and tool results.
 
 use kaguya_protocol::proto;
 use std::sync::Arc;
@@ -8,14 +8,14 @@ use tokio::sync::RwLock;
 
 #[derive(Clone)]
 pub struct History {
-    turns: Arc<RwLock<Vec<proto::ChatMessage>>>,
+    messages: Arc<RwLock<Vec<proto::ChatMessage>>>,
     max_recent: usize,
 }
 
 impl History {
     pub fn new(max_recent: usize) -> Self {
         Self {
-            turns: Arc::new(RwLock::new(Vec::new())),
+            messages: Arc::new(RwLock::new(Vec::new())),
             max_recent,
         }
     }
@@ -40,32 +40,32 @@ impl History {
 
     /// Return the configured recent message window for prompt snapshots.
     pub async fn recent(&self) -> Vec<proto::ChatMessage> {
-        let t = self.turns.read().await;
-        let start = t.len().saturating_sub(self.max_recent);
-        t[start..].to_vec()
+        let m = self.messages.read().await;
+        let start = m.len().saturating_sub(self.max_recent);
+        m[start..].to_vec()
     }
 
     pub async fn last_user_input(&self) -> Option<String> {
-        self.turns
+        self.messages
             .read()
             .await
             .iter()
             .rev()
-            .find(|t| t.role == proto::Role::User as i32)
-            .map(|t| t.content.clone())
+            .find(|m| m.role == proto::Role::User as i32)
+            .map(|m| m.content.clone())
     }
 
     async fn push(&self, role: proto::Role, content: &str, name: &str) {
-        let mut t = self.turns.write().await;
-        t.push(proto::ChatMessage {
+        let mut m = self.messages.write().await;
+        m.push(proto::ChatMessage {
             role: role.into(),
             content: content.to_string(),
             name: name.to_string(),
             timestamp_ms: chrono::Utc::now().timestamp_millis(),
         });
-        if t.len() > self.max_recent * 2 {
-            let excess = t.len().saturating_sub(self.max_recent);
-            t.drain(0..excess);
+        if m.len() > self.max_recent * 2 {
+            let excess = m.len().saturating_sub(self.max_recent);
+            m.drain(0..excess);
         }
     }
 }

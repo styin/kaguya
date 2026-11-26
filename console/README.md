@@ -69,7 +69,7 @@ measurements.
 | --- | --- |
 | TopBar | Version, session identity, WebSocket state/uptime, event counts, reconnect and app controls |
 | LeftRail | Microphone meter/toggle and managed/direct process cards |
-| TurnsPanel | User and Talker timeline, transcript search, generation status and sentence counts |
+| TranscriptPanel | User and Talker timeline, transcript search, generation status and sentence counts |
 | Inspector | Live/latest response or selected generation identity, duration and sentence timestamps |
 | LogsPanel | Supervisor/direct-launch SSE logs, source/level/regex filters, pause, clear, save and collapse |
 
@@ -84,7 +84,7 @@ replay or task/approval authority.
 - `server/plugin.ts`: Supervisor proxy and direct debugging process lifecycle.
 - `src/ws.ts`, `src/types.ts`, `src/store.ts`: wire client, HTTP/WS shapes and UI projections.
 - `src/audio/`: microphone capture worklet and meter.
-- `src/regions/`: TopBar, LeftRail, TurnsPanel, Inspector and LogsPanel.
+- `src/regions/`: TopBar, LeftRail, TranscriptPanel, Inspector and LogsPanel.
 - `vite.config.ts`: development proxies and application version injection.
 
 ## Remaining Work

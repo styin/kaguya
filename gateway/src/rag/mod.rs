@@ -64,7 +64,7 @@ impl RagEngine {
         self.retriever.retrieve(query).await
     }
 
-    /// Post-turn memory evaluation. Keyword triggers
+    /// Post-response memory evaluation. Keyword triggers
     /// produce typed memory entries. Stores full user/assistant content
     /// (only the defensive `max_storage_chars` cap applies); any output-side
     /// budgeting happens at retrieval / export time, not here. To be
@@ -263,13 +263,13 @@ mod tests {
     }
 
     #[test]
-    fn extract_memories_handles_short_turn_pair() {
-        // Short turns shouldn't flood the store with conversation rows —
+    fn extract_memories_handles_short_exchange() {
+        // Short exchanges shouldn't flood the store with conversation rows —
         // the > 20-char gate filters out greetings.
         let mems = RagEngine::extract_memories("hi", "hello");
         assert!(
             !mems.iter().any(|(_, t)| *t == MemoryType::Conversation),
-            "short turns must not produce a Conversation entry"
+            "short exchanges must not produce a Conversation entry"
         );
     }
 }

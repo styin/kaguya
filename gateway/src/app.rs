@@ -64,7 +64,7 @@ pub async fn run(
     });
 
     // ── Components ──
-    let history = History::new(config.history.max_recent_turns);
+    let history = History::new(config.history.max_recent_messages);
     let persona = Persona::load(&config.files.soul_path, &config.files.identity_path).await?;
     let rag_engine = RagEngine::new(&config.rag, &instance_lease.paths.rag_db)?;
     let rag_embedder = rag_engine.embedder.clone();

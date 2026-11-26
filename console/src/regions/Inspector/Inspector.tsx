@@ -1,30 +1,30 @@
 import { useMemo } from "react";
-import { selectStreamingTurn, selectTurns, useStore } from "../../store";
-import { turnKey } from "../TurnsPanel/TurnRow";
+import { selectStreamingGeneration, selectTranscript, useStore } from "../../store";
+import { entryKey } from "../TranscriptPanel/TranscriptRow";
 import { LiveMonitor } from "./LiveMonitor";
-import { TurnDetail } from "./TurnDetail";
+import { EntryDetail } from "./EntryDetail";
 import "./inspector.css";
 
 export function Inspector() {
   const events = useStore((s) => s.events);
-  const selTurn = useStore((s) => s.selTurn);
+  const selectedEntryId = useStore((s) => s.selectedEntryId);
 
-  const turns = useMemo(() => selectTurns(events), [events]);
-  const streaming = useMemo(() => selectStreamingTurn(turns), [turns]);
+  const entries = useMemo(() => selectTranscript(events), [events]);
+  const streaming = useMemo(() => selectStreamingGeneration(entries), [entries]);
   const latest = useMemo(() => {
-    for (let i = turns.length - 1; i >= 0; i--) {
-      const t = turns[i];
-      if (t.kind === "assistant" && t.complete_at !== null) return t;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i];
+      if (e.kind === "assistant" && e.complete_at !== null) return e;
     }
     return null;
-  }, [turns]);
+  }, [entries]);
 
   const selected = useMemo(
-    () => (selTurn === null ? null : turns.find((t) => turnKey(t) === selTurn) ?? null),
-    [turns, selTurn],
+    () => (selectedEntryId === null ? null : entries.find((e) => entryKey(e) === selectedEntryId) ?? null),
+    [entries, selectedEntryId],
   );
 
   return selected
-    ? <TurnDetail turn={selected} />
+    ? <EntryDetail entry={selected} />
     : <LiveMonitor streaming={streaming} latest={latest} />;
 }

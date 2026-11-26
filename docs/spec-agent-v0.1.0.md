@@ -17,7 +17,7 @@ The Listener and Talker share a single Python process to avoid GPU context switc
 ┌───────────────────────────────────────────────────────────────┐
 │  Process 2: Listener + Talker (Python)                         │
 │  - Shared GPU context (faster-whisper + Kokoro on same GPU)    │
-│  - Listener: RealtimeSTT (VAD + STT + turn detection)          │
+│  - Listener: RealtimeSTT (VAD + STT + endpointing)             │
 │  - Talker: RealtimeTTS (Kokoro) + LLM HTTP client              │
 │  - Inline barge-in handling, sentence boundary detection       │
 │  - gRPC servers ← Gateway clients                             │
@@ -69,10 +69,10 @@ The Listener is a lightweight, always-on audio sensor. It converts audio to text
 - Decode Opus frames to PCM audio.
 - Run Voice Activity Detection (Silero VAD) to detect speech onset and offset. Emit `vad_speech_start` and `vad_speech_end` events to the Gateway via gRPC.
 - Run streaming STT (faster-whisper) on speech-containing audio to produce partial and final transcripts.
-- Perform turn detection: distinguish mid-sentence pauses from genuine end-of-turn using silence duration, syntactic completeness, and optionally a learned turn detection model (Phase 2).
+- Perform utterance endpointing: distinguish mid-sentence pauses from genuine utterance boundaries using silence duration, syntactic completeness, and optionally a learned endpointing model (Phase 2).
 - Emit structured events to the Gateway via gRPC: `vad_speech_start`, `vad_speech_end`, `partial_transcript`, `final_transcript`.
 
-### 2.3 VAD and Turn Detection — Two Layers
+### 2.3 VAD and Endpointing — Two Layers
 
 Both layers run inside the Listener, solving different problems at different timescales.
 
@@ -83,16 +83,16 @@ Both layers run inside the Listener, solving different problems at different tim
 - Gates STT processing (faster-whisper only runs on speech-containing frames, saving GPU cycles).
 - Provides immediate state signals to the Gateway for inline barge-in and silence timer cancellation.
 
-**Turn detection** answers: "Has the user finished their conversational turn?" Uses richer signals:
+**Endpointing** answers: "Has the user finished their current utterance?" Uses richer signals:
 
 - STT transcript content (syntactic completeness).
 - Accumulated silence duration.
-- Optionally a learned turn detection model (Phase 2).
-- Only fires `final_transcript` when a genuine end-of-turn is detected.
+- Optionally a learned endpointing model (Phase 2; external literature often calls this "turn detection").
+- Only fires `final_transcript` when a genuine utterance boundary is detected.
 
-### 2.4 Turn Detection — Phase 1 (Rule-Based)
+### 2.4 Endpointing — Phase 1 (Rule-Based)
 
-Custom turn detection using silence duration and syntactic analysis. The implementation combines silence tracking with syntactic completeness checks on the current STT buffer.
+Custom endpointing using silence duration and syntactic analysis. The implementation combines silence tracking with syntactic completeness checks on the current STT buffer.
 
 - Silence < 300ms: likely mid-sentence pause. Continue accumulating.
 - Silence 300-800ms with incomplete syntax (no terminal punctuation, dangling preposition, open clause): likely still speaking. Wait.
@@ -101,7 +101,7 @@ Custom turn detection using silence duration and syntactic analysis. The impleme
 
 Thresholds are configurable per deployment environment.
 
-A learned turn detector remains a candidate for future evaluation (REF-004). No provider accuracy figure is a Kaguya acceptance result.
+A learned endpointing model remains a candidate for future evaluation (REF-004). No provider accuracy figure is a Kaguya acceptance result.
 
 ### 2.5 Example Event Flow
 
@@ -113,11 +113,11 @@ Listener:
   VAD detects speech onset → emits vad_speech_start [P2]
   STT processes frames: "Can you check the..."
   VAD detects 300ms silence → emits vad_speech_end [P2]
-  Turn detection: incomplete syntax → does NOT emit final_transcript, waits
+  Endpointing: incomplete syntax → does NOT emit final_transcript, waits
   VAD detects speech resumes → emits vad_speech_start [P2]
   STT continues: "...Goedel pipeline status"
   VAD detects longer silence → emits vad_speech_end [P2]
-  Turn detection: complete sentence + sustained silence → emits final_transcript [P1]
+  Endpointing: complete sentence + sustained silence → emits final_transcript [P1]
 ```
 
 Gateway Input Stream (resulting events):
@@ -128,7 +128,7 @@ Gateway Input Stream (resulting events):
 14:30:01.500  vad_speech_end                                    [P2]  ← mid-sentence pause
 14:30:01.700  vad_speech_start                                  [P2]  ← user resumes
 14:30:02.100  vad_speech_end                                    [P2]  ← real end
-14:30:02.400  final_transcript: "Can you check the Goedel..."  [P1]  ← turn detected
+14:30:02.400  final_transcript: "Can you check the Goedel..."  [P1]  ← utterance endpointed
 ```
 
 The Gateway uses `vad_speech_start/end` for inline barge-in and silence timer cancellation. It uses `partial_transcript` for speculative prefill (Phase 2). It uses `final_transcript` as the trigger to assemble a context package and invoke the Talker.
@@ -148,7 +148,7 @@ The Listener is built on **RealtimeSTT** (KoljaB/RealtimeSTT).
 - Configurable silence thresholds and recording parameters.
 - Callback-based architecture: `on_vad_detect_start`, `on_vad_detect_stop`, `on_realtime_transcription_update`, `on_transcription_complete`.
 
-RealtimeSTT handles the audio frame → VAD → STT → partial/final transcript pipeline. The Listener wraps RealtimeSTT's callbacks, translating them into gRPC events sent to the Gateway, and adding the custom turn detection logic on top.
+RealtimeSTT handles the audio frame → VAD → STT → partial/final transcript pipeline. The Listener wraps RealtimeSTT's callbacks, translating them into gRPC events sent to the Gateway, and adding the custom endpointing logic on top.
 
 - Language: Python.
 - Runs as a persistent `asyncio` task within Process 2 (shared with Talker).
@@ -157,7 +157,7 @@ RealtimeSTT handles the audio frame → VAD → STT → partial/final transcript
 ### 2.8 Component Selection (STT + VAD)
 
 Current defaults use faster-whisper for STT, RealtimeSTT's VAD integration and
-Kaguya's rule-based turn detector. Configuration owns model/device selections
+Kaguya's rule-based endpointer. Configuration owns model/device selections
 and timing thresholds. Recognition quality, memory use and endpointing accuracy
 need evaluation on the selected host and speech corpus; no provider benchmark
 is adopted as a Kaguya acceptance result.
@@ -250,8 +250,8 @@ not own durable conversation state or load instance data itself.
   - User asks a complex multi-step task → [DELEGATE:description]]
 [System: Current context — time, active tasks, recent history summary]
 [Memory: synthesized memory_md — user profile + project context + recent semantic memories, sourced from the Gateway's RAG store]
-[Retrieval: top-k entries returned from this turn's hybrid query (BM25 + optional vector), each tagged with its source]
-[Conversation: Recent turns]
+[Retrieval: top-k entries returned from this input's hybrid query (BM25 + optional vector), each tagged with its source]
+[Conversation: Recent messages]
 [User: {final_transcript}]
 ```
 
@@ -355,13 +355,13 @@ device-latency accounting; those remain live playback acceptance work.
 
 ### 3.9 KV Cache Prefill Strategy
 
-The LLM prompt has two parts: a _stable prefix_ (system prompt + memory + conversation history) that changes only between turns, and a _variable suffix_ (the user's current input) that changes per request. The stable prefix is typically large (~1000-3000 tokens); user input is small (~10-50 tokens).
+The LLM prompt has two parts: a _stable prefix_ (system prompt + memory + conversation history) that changes only between generations, and a _variable suffix_ (the current trigger) that changes per request. The stable prefix is typically large (~1000-3000 tokens); user input is small (~10-50 tokens).
 
 **Phase 1 — Always-On Prefix Prefill.** After a non-interrupted generation completes, Gateway sends a fresh `PromptContext` through scoped `PrefillCache`. It contains updated history and no `GenerationStart` or trigger. The Talker issues:
 
 ```json
 {
-  "prompt": "[system + memory + history including turn N] User: ",
+  "prompt": "[system + memory + history including generation N] User: ",
   "n_predict": 0,
   "cache_prompt": true
 }
@@ -372,7 +372,7 @@ Their benefit depends on provider cache behavior and prefix equality. Measure
 first-token/first-sentence latency and contention on the selected deployment; no
 local speedup is established by this specification.
 
-Cache invalidation: if memory context changes between turns (e.g., the post-turn `RagEngine::evaluate_and_store` adds entries that change the synthesized `memory_md`, or a Reasoner completes), the Gateway sends a fresh `UpdatePersona` followed by a new `PrefillCache` call with the updated context.
+Cache invalidation: if memory context changes between generations (e.g., the post-response `RagEngine::evaluate_and_store` adds entries that change the synthesized `memory_md`, or a Reasoner completes), the Gateway sends a fresh `UpdatePersona` followed by a new `PrefillCache` call with the updated context.
 
 **Phase 2 — Partial Transcript Prefill.** The Gateway forwards each `partial_transcript` event as an incremental prefill request. The Talker extends the cached prefix:
 
@@ -432,7 +432,7 @@ The Listener and Talker use **component libraries** (RealtimeSTT, RealtimeTTS) r
 | Responsibility | Source |
 | --- | --- |
 | VAD/STT callbacks and raw audio ingress | [Listener](../talker/voice/listener.py) |
-| Silence/syntax turn detection | [Turn detector](../talker/voice/turn_detector.py) |
+| Silence/syntax utterance endpointing | [Endpointer](../talker/voice/endpointing.py) |
 | Generation, cancellation and scoped RPCs | [Talker server](../talker/server.py) |
 | Prompt formatting and token stream | [Inference modules](../talker/inference/) |
 | Sentence/tag normalization | [Soul container](../talker/inference/soul_container.py) |
@@ -506,7 +506,7 @@ service TalkerService {
   // TalkerOutput (sentences, emotion tags, tool requests, barge-in acks,
   // response_complete).
   rpc Converse(stream TalkerInput) returns (stream TalkerOutput);
-  // Between-turn: speculative prefix prefill on warm cache.
+  // Between-generation: speculative prefix prefill on warm cache.
   rpc PrefillCache(PrefillRequest) returns (PrefillAck);
   // Persona delivery — soul + identity + synthesized memory_md.
   rpc UpdatePersona(UpdatePersonaRequest) returns (PersonaAck);
@@ -587,7 +587,7 @@ included in a measured current-path latency budget. See R8 in the
 
 Persona enforced via `SOUL.md` + `IDENTITY.md` loaded by the Gateway at startup and delivered to the Talker via `UpdatePersona` gRPC. The Gateway's RAG engine synthesizes a `memory_md` document (user profile + project context + recent semantic memories from its SQLite store) and bundles it into the same `UpdatePersona` call; the Talker caches all three alongside the persona files. The Talker injects the cached values into every LLM prompt; Gateway re-sends them on reconnect and actual changes, not in every `GenerationStart`. Action tags (`[EMOTION:...]`, `[DELEGATE:...]`, `[TOOL:...]`) instructed in the system prompt.
 
-When the Gateway's post-turn `RagEngine::evaluate_and_store` adds entries that change the synthesized `memory_md`, it sends a fresh `UpdatePersona` call to the Talker with the new content. The Talker replaces its cached copy. The Talker never reads or writes any file directly.
+When the Gateway's post-response `RagEngine::evaluate_and_store` adds entries that change the synthesized `memory_md`, it sends a fresh `UpdatePersona` call to the Talker with the new content. The Talker replaces its cached copy. The Talker never reads or writes any file directly.
 
 ### 8.2 Phase 2: QLoRA Fine-Tuning
 
@@ -617,12 +617,12 @@ Audio can be disabled. In text-only mode: Listener is inactive, Talker returns t
 
 ### Phase 1 Scope (implementation and acceptance tracked in R0-R8)
 
-- Listener: RealtimeSTT (faster-whisper + Silero VAD) with custom rule-based turn detection.
+- Listener: RealtimeSTT (faster-whisper + Silero VAD) with custom rule-based utterance endpointing.
 - Talker: Qwen3-8B via llama.cpp + RealtimeTTS with Kokoro, sentence-level streaming.
 - Soul container post-processing (tag normalization, validation, interception).
 - Tool call flow: LLM emits [TOOL:...] → soul container intercepts → gRPC to Gateway → result → new inference round.
 - Inline barge-in handling with completed-batch accounting; playback validation remains open.
-- Always-on prefix KV cache prefill (system + memory + history pre-warmed between turns).
+- Always-on prefix KV cache prefill (system + memory + history pre-warmed between generations).
 - Planned Reasoner adapter; backend choice and execution binding remain R6.
 - Persona + memory enforcement via system prompt (`SOUL.md` + `IDENTITY.md` + RAG-synthesized `memory_md` delivered by Gateway via `UpdatePersona`).
 - Text-only fallback mode.
@@ -641,7 +641,7 @@ Audio can be disabled. In text-only mode: Listener is inactive, Talker returns t
 - QLoRA-tuned LLM with consistent action tags.
 - Custom TTS voice (Chatterbox/Qwen3-TTS).
 - Half-cascading exploration (Audio Encoder → Text LLM → TTS).
-- Learned turn detection model.
+- Learned endpointing model.
 - Full Deliberative Narration with filtered intermediate narration.
 - Pre-emptive RAG on partial transcripts (Gateway-triggered, Talker handles prefill).
 - TTS provider abstraction (unified Python protocol for Kokoro, Chatterbox, cloud fallbacks).

@@ -46,7 +46,7 @@ soul_path = "../init sources/SOUL.md"
 identity_path = "../init sources/IDENTITY.md"
 workspace_root = "../workspace"
 [history]
-max_recent_turns = 10
+max_recent_messages = 10
 [silence]
 soft_prompt_secs = 1
 follow_up_secs = 2

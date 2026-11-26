@@ -445,13 +445,13 @@ mod tests {
         let mut state = fresh_state();
         state.current_response = "stale text".into();
 
-        let actions = handle_response_started(&mut state, "turn-1");
+        let actions = handle_response_started(&mut state, "gen-1");
 
         assert!(state.current_response.is_empty());
         assert_eq!(
             actions,
             vec![PipelineAction::SendResponseStarted {
-                generation_id: "turn-1".into()
+                generation_id: "gen-1".into()
             }]
         );
     }
@@ -548,11 +548,11 @@ mod tests {
         let mut state = fresh_state();
         state.current_response = "The answer is 42. ".into();
         state.current_dispatch_kind = Some(DispatchKind::UserIntent);
-        state.last_user_generation_id = "turn-abc".into();
+        state.last_user_generation_id = "gen-abc".into();
 
         let actions = handle_response_complete(
             &mut state,
-            "turn-abc",
+            "gen-abc",
             false,
             Some("What is the meaning?".into()),
         );
@@ -574,7 +574,7 @@ mod tests {
         state.current_dispatch_kind = Some(DispatchKind::ToolResult);
 
         let actions =
-            handle_response_complete(&mut state, "turn-xyz", false, Some("old user input".into()));
+            handle_response_complete(&mut state, "gen-xyz", false, Some("old user input".into()));
 
         assert!(!actions
             .iter()
@@ -586,12 +586,12 @@ mod tests {
     }
 
     #[test]
-    fn response_complete_skips_all_post_turn_when_interrupted() {
+    fn response_complete_skips_all_post_response_when_interrupted() {
         let mut state = fresh_state();
         state.current_response = "partial ".into();
         state.current_dispatch_kind = Some(DispatchKind::UserIntent);
 
-        let actions = handle_response_complete(&mut state, "turn-int", true, None);
+        let actions = handle_response_complete(&mut state, "gen-int", true, None);
 
         // No assistant history, no memory, no prefill.
         assert!(!actions
@@ -605,7 +605,7 @@ mod tests {
         // Still resets silence and sends complete.
         assert!(actions.contains(&PipelineAction::StartSilenceTimers));
         assert!(actions.contains(&PipelineAction::SendResponseComplete {
-            generation_id: "turn-int".into(),
+            generation_id: "gen-int".into(),
             was_interrupted: true,
         }));
     }
@@ -617,7 +617,7 @@ mod tests {
         state.current_dispatch_kind = Some(DispatchKind::UserIntent);
         state.active_gen = Some(tokio_util::sync::CancellationToken::new());
 
-        let _ = handle_response_complete(&mut state, "turn-r", false, None);
+        let _ = handle_response_complete(&mut state, "gen-r", false, None);
 
         assert!(state.active_gen.is_none());
         assert!(state.current_dispatch_kind.is_none());
@@ -981,11 +981,11 @@ mod tests {
         let mut state = fresh_state();
         state.current_response = "   ".into(); // whitespace only
         state.current_dispatch_kind = Some(DispatchKind::UserIntent);
-        state.last_user_generation_id = "turn-empty".into();
+        state.last_user_generation_id = "gen-empty".into();
 
         let actions = handle_response_complete(
             &mut state,
-            "turn-empty",
+            "gen-empty",
             false,
             Some("user said something".into()),
         );
@@ -1002,7 +1002,7 @@ mod tests {
                 .any(|a| matches!(a, PipelineAction::EvaluateAndStoreMemory { .. })),
             "should not persist empty assistant response to memory"
         );
-        // Post-turn persona + prefill still fire.
+        // Post-response persona + prefill still fire.
         assert!(actions.contains(&PipelineAction::UpdatePersonaIfChanged));
         assert!(actions.contains(&PipelineAction::PrefillCache));
     }
@@ -1014,7 +1014,7 @@ mod tests {
         state.current_dispatch_kind = None; // e.g. stale state
 
         let actions =
-            handle_response_complete(&mut state, "turn-none", false, Some("user question".into()));
+            handle_response_complete(&mut state, "gen-none", false, Some("user question".into()));
 
         assert!(
             !actions
@@ -1035,7 +1035,7 @@ mod tests {
         state.current_dispatch_kind = Some(DispatchKind::UserIntent);
 
         let actions = handle_response_complete(
-            &mut state, "turn-nui", false, None, // no last_user_input
+            &mut state, "gen-nui", false, None, // no last_user_input
         );
 
         assert!(
@@ -1052,10 +1052,10 @@ mod tests {
         let mut state = fresh_state();
         state.current_response = "response text ".into();
         state.current_dispatch_kind = Some(DispatchKind::UserIntent);
-        state.last_user_generation_id = "turn-ord".into();
+        state.last_user_generation_id = "gen-ord".into();
 
         let actions =
-            handle_response_complete(&mut state, "turn-ord", false, Some("user msg".into()));
+            handle_response_complete(&mut state, "gen-ord", false, Some("user msg".into()));
 
         // Expected order:
         //  0: AppendAssistantHistory
@@ -1227,7 +1227,7 @@ mod tests {
         state.current_response = "some text ".into();
         state.current_dispatch_kind = Some(DispatchKind::ToolResult);
 
-        let _ = handle_response_complete(&mut state, "turn-cancel", false, None);
+        let _ = handle_response_complete(&mut state, "gen-cancel", false, None);
 
         assert!(state.active_gen.is_none());
         assert!(

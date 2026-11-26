@@ -14,7 +14,7 @@ const store = await import(`data:text/javascript;base64,${Buffer.from(compiled.o
 const incoming = (ts, event_type, data) => ({ kind: "ws_in", ts, msg: { event_type, data } });
 
 test("queued output stays associated with its originating generation", () => {
-  const turns = store.selectTurns([
+  const entries = store.selectTranscript([
     incoming(1, "response_started", { generation_id: "g1" }),
     incoming(2, "response_started", { generation_id: "g2" }),
     incoming(3, "sentence", { generation_id: "g1", text: "delayed g1" }),
@@ -26,12 +26,12 @@ test("queued output stays associated with its originating generation", () => {
     incoming(9, "sentence", { generation_id: "g1", text: "known late output" }),
     incoming(10, "response_complete", { generation_id: "g2", interrupted: false }),
   ]);
-  assert.deepEqual(turns.map((turn) => turn.generation_id), ["g1", "g2"]);
-  assert.deepEqual(turns[0].sentences.map((sentence) => sentence.text), ["delayed g1", "known late output"]);
-  assert.equal(turns[0].interrupted, true);
-  assert.equal(turns[0].complete_at, 8);
-  assert.equal(turns[0].emotion, undefined);
-  assert.deepEqual(turns[1].sentences, []);
-  assert.equal(turns[1].emotion, "calm");
-  assert.equal(turns[1].complete_at, 10);
+  assert.deepEqual(entries.map((entry) => entry.generation_id), ["g1", "g2"]);
+  assert.deepEqual(entries[0].sentences.map((sentence) => sentence.text), ["delayed g1", "known late output"]);
+  assert.equal(entries[0].interrupted, true);
+  assert.equal(entries[0].complete_at, 8);
+  assert.equal(entries[0].emotion, undefined);
+  assert.deepEqual(entries[1].sentences, []);
+  assert.equal(entries[1].emotion, "calm");
+  assert.equal(entries[1].complete_at, 10);
 });
