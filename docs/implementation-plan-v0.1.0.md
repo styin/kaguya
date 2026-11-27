@@ -166,7 +166,7 @@ stages below.
 | Stage | Focus | Main prerequisites | Status |
 | --- | --- | --- | --- |
 | R0 | Structural extraction and documentation alignment | Existing baseline | Complete for this extraction; Windows checks passed; R8 responsiveness/live/cross-host acceptance remains open |
-| R1 | Instance/session identity; `turn*` deprecation; generation correctness; persistence & provenance; configuration foundation | R0 | R1a implemented; R1b pure naming refactor implemented on `session-2`; R1a host/deployment acceptance and post-R1b wire `snake_case` cleanup → generation correctness → R1c → R1d remain |
+| R1 | Instance/session identity; `turn*` deprecation; generation correctness; persistence & provenance; configuration foundation | R0 | R1a implemented; R1b complete; R1a host/deployment acceptance and post-R1b wire `snake_case` cleanup → generation correctness → R1c → R1d remain |
 | R2 | Policy management | R1 identity and R1d deployment policy foundation | Pending |
 | R3 | Task management and lifecycle | R1; R2 approval semantics | Volatile delegation precursor only |
 | R4 | Workspace management and lifecycle | R1/R3 association contracts | Configured-root precursor only |
@@ -234,7 +234,7 @@ Conversational "turn" is deprecated (no `TurnId` or turn lifecycle): Kaguya is o
 
 - [x] **Complete inventory + naming map:** Classified every `turn*` identifier, type, config key, file, comment, and doc by actual meaning: `Endpointer` (`voice/endpointing.py`) for Listener end-of-speech segmentation, `max_recent_messages` / `History.messages` for message-count windows, `TranscriptPanel` / `TranscriptEntry` (`GenerationEntry | InputEntry`) for Console views, and `"post-response"` / `"between generations"` / `"per generation"` across Gateway/Talker/specs. Keep external literature terms in `REFERENCES.md` mapped to `"endpointing"`.
 - [x] **Coordinated refactor:** Applied the naming map across Gateway, Talker/Listener, protobuf comments/stubs, Console, Supervisor tests (removing obsolete `turnId` assertions), tests, and specs/docs without wire schema or behavior changes. Prompt wording in `config/SOUL.md` lands in its own isolated commit.
-- [ ] **Acceptance:** Review the naming map and diffs, verify all Rust/Python/Console/buf checks pass (recorded in §2.3), and verify zero stray internal `turn*` symbols remain before proceeding to the standalone Supervisor HTTP/telemetry `snake_case` cleanup and Generation Correctness.
+- [x] **Acceptance:** Review the naming map and diffs, verify all Rust/Python/Console/buf checks pass (recorded in §2.3), and verify zero stray internal `turn*` symbols remain before proceeding to the standalone Supervisor HTTP/telemetry `snake_case` cleanup and Generation Correctness.
 
 #### Generation Correctness (before R1c)
 
