@@ -520,16 +520,18 @@ The current TalkerOutput oneof is defined in the canonical schema:
 | ResponseComplete | Conditional history/RAG/persona/prefill work, reset state, restart silence and emit completion metadata |
 
 Messages have a per-stream sequence field and an outer `generation_id` on
-`TalkerOutput`. The Talker client checks every output against the generation
+`TalkerOutput`. `generation_id` is an opaque, non-empty string with no receiver
+format validation. The Talker client checks every output against the generation
 that opened its stream before forwarding the generated protobuf into the shared
-queue. Missing or mismatched IDs are rejected and degrade connection readiness.
-The common envelope supplies provenance for every payload, including tool,
-delegation, and barge-in output; lifecycle payloads do not duplicate the ID.
-
-This adds provenance, not a new stale-generation policy. Existing shared response
-accumulation and cancellation behavior remain; late-event acceptance, runtime
-ordering, and interruption races still need explicit R1b/R8 work. Token streaming
-and audio processing remain inside the voice service. Raw speech audio is not a TalkerOutput protobuf payload.
+queue, and tracks active stream ownership per dispatch so an exiting stale stream
+cannot clear a newer stream's sender. Missing or mismatched per-stream envelope
+IDs degrade connection readiness. In the pipeline loop, Gateway tracks
+`SessionState::active_generation_id`, drops any `TalkerOutput` whose
+`generation_id` does not match the active generation, and emits targeted
+`BargeIn { generation_id }` signals (both on P2 speech start when active and on
+P0 `Stop`). Token streaming and audio processing remain inside the voice service;
+scheduling and cancellation responsiveness under slow awaits remain tracked for
+R8. Raw speech audio is not a TalkerOutput protobuf payload.
 
 ## 14. Workspace, Policy and Execution Binding
 

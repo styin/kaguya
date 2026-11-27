@@ -537,14 +537,19 @@ before persona, speaker, Listener state, or control queues are mutated.
 | Gateway `SendControl` | `ControlRequest.session` plus `ControlSignal`; scope validation precedes handling, STOP/SHUTDOWN enter P0, approval returns `UNIMPLEMENTED` |
 
 Converse validates the first message, prompt, and trigger before response headers
-and generation side effects. Each RPC serves one generation; another Start on
-the same stream is invalid. Every `TalkerOutput` echoes its `generation_id` in
-the outer envelope, including sentences, emotions, tool/delegation requests,
-and barge-in acknowledgments. `ResponseStarted` is a marker and
-`ResponseComplete` carries the interruption outcome; neither duplicates the ID.
-Gateway rejects a missing or mismatched envelope ID before forwarding the
-generated protobuf directly into the shared queue. This does not establish a
-new stale-generation rejection or cancellation policy.
+and generation side effects. `GenerationStart.generation_id` is an opaque,
+non-empty string: receivers validate non-emptiness and exact equality without
+enforcing UUID or prefix formats. At most one `Converse` RPC is active at a
+time: once a new request passes validation, Talker preempts the prior active
+`Converse` (cancelling its generation stream and stopping/resetting the shared
+speaker) before starting the new generation. Every `TalkerOutput` echoes its
+`generation_id` in the outer envelope, including sentences, emotions,
+tool/delegation requests, and barge-in acknowledgments. `ResponseStarted` is a
+marker and `ResponseComplete` carries the interruption outcome; neither duplicates
+the ID. `TalkerClient` checks every output against the stream's originating
+generation, drops stale `TalkerOutput` messages whose `generation_id` does not
+match `SessionState::active_generation_id`, and targets `BargeIn` signals to the
+active generation ID.
 
 Audio still uses the unchanged raw 39-byte connection prefix followed by
 length-prefixed frames. The immutable `InstanceSessionBinding` in

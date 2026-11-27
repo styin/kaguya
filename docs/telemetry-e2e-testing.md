@@ -218,11 +218,12 @@ protobuf payloads do not repeat it. The Console associates those events with
 that generation, including delayed
 output, and does not append unknown/missing references to an unrelated response.
 
-For a manual Console check, start a second generation while output from the first
-is still queued. Sentence/emotion events must retain the first generation's ID.
-This checks provenance and display association; it does not establish a new
-stale-event rejection or cancellation policy. `/ws/debug` and generation snapshot
-inspection remain deferred.
+For a manual Console check, inspect events carrying distinct `generation_id`
+values: Console associates sentence/emotion events with their originating
+generation and rejects unknown references, while Gateway drops late
+`TalkerOutput` events for superseded generations and targets `BargeIn` to the
+active generation. `/ws/debug` and generation snapshot inspection remain
+deferred.
 
 ## Automated checks
 

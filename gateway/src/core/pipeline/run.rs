@@ -41,10 +41,16 @@ pub async fn run(
                 match ctrl {
                     ControlSignal::Stop => {
                         info!("P0: STOP");
+                        let interrupted_generation = session.active_generation_id.clone();
+                        if let Some(generation_id) = interrupted_generation.as_deref() {
+                            talker.barge_in(generation_id).await;
+                        }
                         session.cancel_active_gen();
                         session.cancel_active_silence();
                         reasoner.cancel_all().await;
-                        talker.barge_in().await;
+                        if let Some(generation_id) = interrupted_generation {
+                            pipeline.output.send_response_complete(&generation_id, true);
+                        }
                     }
                     ControlSignal::Shutdown => {
                         info!("P0: SHUTDOWN");
@@ -60,6 +66,14 @@ pub async fn run(
             // ── Talker Output ──
             Some(out) = talker_output_rx.recv() => {
                 let generation_id = &out.generation_id;
+                if !session.is_active_generation(generation_id) {
+                    debug!(
+                        %generation_id,
+                        active_generation_id = ?session.active_generation_id,
+                        "dropping stale Talker generation event"
+                    );
+                    continue;
+                }
                 debug!(%generation_id, "processing Talker generation event");
                 let actions = match out.payload {
                     Some(proto::talker_output::Payload::ResponseStarted(_)) => {
@@ -70,7 +84,7 @@ pub async fn run(
                         handlers::handle_sentence(&mut session, generation_id, &se.text)
                     }
                     Some(proto::talker_output::Payload::Emotion(em)) => {
-                        handlers::handle_emotion(generation_id, &em.emotion)
+                        handlers::handle_emotion(&session, generation_id, &em.emotion)
                     }
                     Some(proto::talker_output::Payload::ToolRequest(tr)) => {
                         info!(tool = %tr.tool_name, "→ [TOOL]");
@@ -79,17 +93,22 @@ pub async fn run(
                             warn!(tool = %tr.tool_name, "rejecting unknown tool (likely hallucinated)");
                         }
                         handlers::handle_tool_request(
-                            &tr.tool_name, &tr.request_id, &tr.args_json,
-                            tool_exists, &tools.name_list(),
+                            &session,
+                            generation_id,
+                            &tr.tool_name,
+                            &tr.request_id,
+                            &tr.args_json,
+                            tool_exists,
+                            &tools.name_list(),
                         )
                     }
                     Some(proto::talker_output::Payload::DelegateRequest(dr)) => {
                         info!(task = %dr.task_id, "→ [DELEGATE]");
-                        handlers::handle_delegate_request(&dr.task_id, &dr.description)
+                        handlers::handle_delegate_request(&session, generation_id, &dr.task_id, &dr.description)
                     }
                     Some(proto::talker_output::Payload::BargeInAck(ack)) => {
                         debug!("← BargeInAck");
-                        handlers::handle_barge_in_ack(&ack.spoken_text)
+                        handlers::handle_barge_in_ack(&session, generation_id, &ack.spoken_text)
                     }
                     Some(proto::talker_output::Payload::ResponseComplete(rc)) => {
                         debug!(interrupted = rc.was_interrupted, "response complete");
@@ -100,7 +119,9 @@ pub async fn run(
                     }
                     None => continue,
                 };
-                pipeline.executor(&mut session).execute_all(actions).await;
+                if !actions.is_empty() {
+                    pipeline.executor(&mut session).execute_all(actions).await;
+                }
             }
 
             // ── P1: User Intent ──

@@ -13,6 +13,8 @@ use kaguya_protocol::proto;
 /// and executor across event loop iterations.
 #[derive(Debug)]
 pub struct SessionState {
+    /// Opaque, non-empty identifier of the active Talker generation, if any.
+    pub active_generation_id: Option<String>,
     /// Cancellation token for the active Talker generation, if any.
     pub active_gen: Option<CancellationToken>,
     /// Cancellation token for the active silence timer cascade, if any.
@@ -32,6 +34,7 @@ impl SessionState {
     /// Initialize state for a new conversation session.
     pub fn new(initial_memory_md: String) -> Self {
         Self {
+            active_generation_id: None,
             active_gen: None,
             active_silence: None,
             current_response: String::new(),
@@ -43,14 +46,29 @@ impl SessionState {
 
     /// Returns `true` if a Talker generation is currently in progress.
     pub fn is_generating(&self) -> bool {
-        self.active_gen.is_some()
+        self.active_generation_id.is_some() || self.active_gen.is_some()
     }
 
-    /// Cancel the active Talker generation, if any.
+    /// Returns `true` when `generation_id` is non-empty and matches the active generation.
+    pub fn is_active_generation(&self, generation_id: &str) -> bool {
+        !generation_id.is_empty() && self.active_generation_id.as_deref() == Some(generation_id)
+    }
+
+    /// Transition session state to a newly dispatched generation, cancelling any prior one.
+    pub fn begin_generation(&mut self, generation_id: String, kind: DispatchKind) {
+        self.cancel_active_gen();
+        self.active_generation_id = Some(generation_id);
+        self.current_dispatch_kind = Some(kind);
+    }
+
+    /// Cancel and clear the active Talker generation state, if any.
     pub fn cancel_active_gen(&mut self) {
         if let Some(t) = self.active_gen.take() {
             t.cancel();
         }
+        self.active_generation_id = None;
+        self.current_dispatch_kind = None;
+        self.current_response.clear();
     }
 
     /// Cancel the active silence timer cascade, if any.
@@ -74,8 +92,10 @@ pub enum PipelineAction {
         context: proto::GenerationStart,
         kind: DispatchKind,
     },
-    /// Interrupt the active generation stream.
-    BargeIn,
+    /// Interrupt the specified active generation stream.
+    BargeIn {
+        generation_id: String,
+    },
 
     // ── Output ──
     SendResponseStarted {
@@ -150,6 +170,7 @@ mod tests {
     fn session_state_new_initializes_empty() {
         let state = SessionState::new("# Memory".into());
         assert_eq!(state.last_memory_md, "# Memory");
+        assert!(state.active_generation_id.is_none());
         assert!(!state.is_generating());
         assert!(state.current_response.is_empty());
         assert!(state.last_user_generation_id.is_empty());
@@ -157,12 +178,50 @@ mod tests {
     }
 
     #[test]
-    fn is_generating_reflects_active_gen() {
+    fn is_generating_reflects_active_gen_or_id() {
         let mut state = SessionState::new(String::new());
         assert!(!state.is_generating());
 
+        state.active_generation_id = Some("gen-1".into());
+        assert!(state.is_generating());
+
+        state.active_generation_id = None;
         state.active_gen = Some(CancellationToken::new());
         assert!(state.is_generating());
+    }
+
+    #[test]
+    fn is_active_generation_treats_id_as_opaque_non_empty_string() {
+        let mut state = SessionState::new(String::new());
+        assert!(!state.is_active_generation(""));
+        assert!(!state.is_active_generation("gen-1"));
+
+        state.active_generation_id = Some("opaque/id:42".into());
+        assert!(state.is_active_generation("opaque/id:42"));
+        assert!(!state.is_active_generation("other"));
+        assert!(!state.is_active_generation(""));
+
+        state.active_generation_id = Some(String::new());
+        assert!(!state.is_active_generation(""));
+    }
+
+    #[test]
+    fn begin_generation_cancels_prior_and_sets_new_state() {
+        let mut state = SessionState::new(String::new());
+        let old_token = CancellationToken::new();
+        let old_child = old_token.clone();
+        state.active_gen = Some(old_token);
+        state.active_generation_id = Some("gen-1".into());
+        state.current_response = "partial".into();
+        state.current_dispatch_kind = Some(DispatchKind::Silence);
+
+        state.begin_generation("gen-2".into(), DispatchKind::UserIntent);
+
+        assert!(old_child.is_cancelled());
+        assert!(state.active_gen.is_none());
+        assert_eq!(state.active_generation_id.as_deref(), Some("gen-2"));
+        assert_eq!(state.current_dispatch_kind, Some(DispatchKind::UserIntent));
+        assert!(state.current_response.is_empty());
     }
 
     #[test]
@@ -171,10 +230,16 @@ mod tests {
         let token = CancellationToken::new();
         let child = token.clone();
         state.active_gen = Some(token);
+        state.active_generation_id = Some("gen-1".into());
+        state.current_dispatch_kind = Some(DispatchKind::UserIntent);
+        state.current_response = "partial".into();
 
         state.cancel_active_gen();
 
         assert!(state.active_gen.is_none());
+        assert!(state.active_generation_id.is_none());
+        assert!(state.current_dispatch_kind.is_none());
+        assert!(state.current_response.is_empty());
         assert!(child.is_cancelled());
     }
 

@@ -92,16 +92,18 @@ impl<'a> ActionExecutor<'a> {
         match action {
             // ── Talker dispatch ──
             PipelineAction::DispatchTalker { context, kind } => {
-                debug!(?kind, "executor: dispatching Talker");
+                let generation_id = context.generation_id.clone();
+                debug!(?kind, %generation_id, "executor: dispatching Talker");
                 let token = self
                     .talker
                     .dispatch(context, self.talker_output_tx.clone())
                     .await;
                 self.state.active_gen = Some(token);
+                self.state.active_generation_id = Some(generation_id);
             }
 
-            PipelineAction::BargeIn => {
-                self.talker.barge_in().await;
+            PipelineAction::BargeIn { generation_id } => {
+                self.talker.barge_in(&generation_id).await;
             }
 
             // ── Output routing ──

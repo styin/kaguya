@@ -155,6 +155,21 @@ this Windows run; `buf format --diff --exit-code` on Windows hits CRLF line-endi
 differences from `core.autocrlf = true` (formatting verified visually on the
 1-line comment edit in `proto/kaguya/v1/kaguya.proto`).
 
+Wire `snake_case` cleanup + Generation Correctness (2026-11-27, Windows):
+
+| Component | Result |
+| --- | --- |
+| Protocol | `kaguya-protocol`: 1 test; `cargo fmt --all --check` |
+| Gateway | 129 library + 6 CLI tests; `dev-console`: 131 library + 6 CLI + 1 `runtime_status` contract test; `cargo doc -p kaguya-gateway --no-deps` with `-D rustdoc::broken-intra-doc-links` (pre-generation-correctness `snake_case` run passed with 121/123 library tests) |
+| Supervisor | 52 tests (38 library + 3 binary + 2 contract + 9 native); `sandbox-jobobject`: 55 tests (40 library + 3 binary + 3 contract + 9 native) with `--test-threads=1` |
+| Talker | 254 pytest tests (including 9 new `Converse` preemption & opaque `generation_id` cases); `mypy` on 14 source files; `ruff 0.16.6` lint/format on 29 files |
+| Console | 22 tests (`node --test`), `tsc -b` typecheck, Vite production build |
+| Contracts/tooling | `talker/scripts/gen_proto.py` stub regeneration, `buf lint proto/`, `git diff --check` |
+
+Bubblewrap (Linux-only), live voice/GPU/browser paths, and Windows `buf format`
+CRLF diffs were not exercised in this Windows run (proto comment formatting
+verified visually).
+
 These checks do not establish live
 voice/GPU/browser acceptance, cross-host Windows/macOS/Linux operation, or
 completion of the deferred R1-R8 systems. The audit removed compatibility
@@ -166,7 +181,7 @@ stages below.
 | Stage | Focus | Main prerequisites | Status |
 | --- | --- | --- | --- |
 | R0 | Structural extraction and documentation alignment | Existing baseline | Complete for this extraction; Windows checks passed; R8 responsiveness/live/cross-host acceptance remains open |
-| R1 | Instance/session identity; `turn*` deprecation; generation correctness; persistence & provenance; configuration foundation | R0 | R1a implemented; R1b and wire `snake_case` cleanup complete; R1a host/deployment acceptance and generation correctness → R1c → R1d remain |
+| R1 | Instance/session identity; `turn*` deprecation; generation correctness; persistence & provenance; configuration foundation | R0 | R1a implemented; R1b, wire `snake_case` cleanup, and generation correctness complete; R1a host/deployment acceptance and R1c → R1d remain |
 | R2 | Policy management | R1 identity and R1d deployment policy foundation | Pending |
 | R3 | Task management and lifecycle | R1; R2 approval semantics | Volatile delegation precursor only |
 | R4 | Workspace management and lifecycle | R1/R3 association contracts | Configured-root precursor only |
@@ -242,10 +257,10 @@ A standalone behavior change after R1b's rename (and the post-R1b Supervisor wir
 generations are stored. R1b keeps behavior unchanged, and R1c needs a reliable
 current generation. Approved by the owner on 2026-10-30.
 
-- [ ] **Stale output:** Track the active generation (`active_generation_id`) in `SessionState`; drop any `TalkerOutput` whose `generation_id` is not the active one, so a late `ResponseComplete` or `Sentence` from a superseded generation cannot cancel or pollute the current one. Emit targeted `BargeIn { generation_id }` only when a generation is active.
-- [ ] **One active Converse:** Define and enforce in Talker that a new `Converse` preempts the active one, so an older stream cannot keep speaking after the shared speaker resets.
-- [ ] **Generation ID contract:** Document `generation_id` as an opaque, non-empty string; do not add format validation (Gateway mints prefixed UUIDv7 IDs in R1c, and receivers never parse prefixes).
-- [ ] **Acceptance:** Test a stale `ResponseComplete` after a new dispatch, overlapping `Converse` calls, and the user, tool-continuation, Reasoner, silence and barge-in paths.
+- [x] **Stale output:** Track the active generation (`active_generation_id`) in `SessionState`; drop any `TalkerOutput` whose `generation_id` is not the active one, so a late `ResponseComplete` or `Sentence` from a superseded generation cannot cancel or pollute the current one. Emit targeted `BargeIn { generation_id }` only when a generation is active.
+- [x] **One active Converse:** Define and enforce in Talker that a new `Converse` preempts the active one, so an older stream cannot keep speaking after the shared speaker resets.
+- [x] **Generation ID contract:** Document `generation_id` as an opaque, non-empty string; do not add format validation (Gateway mints prefixed UUIDv7 IDs in R1c, and receivers never parse prefixes).
+- [x] **Acceptance:** Test a stale `ResponseComplete` after a new dispatch, overlapping `Converse` calls, and the user, tool-continuation, Reasoner, silence and barge-in paths.
 
 #### R1c — History Persistence, Provenance, Context and Recovery
 

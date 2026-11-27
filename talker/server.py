@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncGenerator, Generator
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import grpc
@@ -39,6 +40,14 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+@dataclass
+class _ActiveConverse:
+    generation_id: str
+    cancel_event: asyncio.Event
+    generation_task: asyncio.Task[None]
+    input_task: asyncio.Task[None]
+
+
 class TalkerServiceServicer(kaguya_pb2_grpc.TalkerServiceServicer):
     def __init__(
         self,
@@ -52,9 +61,11 @@ class TalkerServiceServicer(kaguya_pb2_grpc.TalkerServiceServicer):
         self._persona = kaguya_pb2.PersonaConfig()
         self._identity = IdentityConfig()
         self._binding = binding
+        self._active_converse: _ActiveConverse | None = None
+        self._converse_lock = asyncio.Lock()
 
     # ──────────────────────────────────────────
-    # Converse — one generation with inline interruption
+    # Converse — one active generation with inline interruption & preemption
     # ──────────────────────────────────────────
 
     async def Converse(
@@ -63,8 +74,8 @@ class TalkerServiceServicer(kaguya_pb2_grpc.TalkerServiceServicer):
         context: grpc.aio.ServicerContext,
     ) -> AsyncGenerator[kaguya_pb2.TalkerOutput, None]:
         # The client prequeues start before opening the stream. Read and
-        # validate it before headers: a completed handshake means its fixed
-        # scope and generation trigger have been accepted.
+        # validate it before headers and before preempting any active RPC:
+        # a completed handshake means its fixed scope and trigger passed.
         request_iterator = aiter(request_iterator)
         try:
             first = await anext(request_iterator)
@@ -81,18 +92,13 @@ class TalkerServiceServicer(kaguya_pb2_grpc.TalkerServiceServicer):
             )
         await self._binding.require(first.start.session, context)
         await _validate_generation_start(first.start, context)
-        await context.send_initial_metadata(())
 
-        output_queue: asyncio.Queue[kaguya_pb2.TalkerOutput | Exception] = (
+        output_queue: asyncio.Queue[kaguya_pb2.TalkerOutput | Exception | None] = (
             asyncio.Queue()
         )
         cancel_event = asyncio.Event()
-        self._speaker.reset()
-        generation_task = asyncio.create_task(
-            self._run_generation(first.start, output_queue, cancel_event)
-        )
 
-        async def read_inputs():
+        async def read_inputs() -> None:
             try:
                 async for msg in request_iterator:
                     if msg.WhichOneof("payload") != "barge_in":
@@ -123,27 +129,81 @@ class TalkerServiceServicer(kaguya_pb2_grpc.TalkerServiceServicer):
                 # coroutine even when inference has produced no output yet.
                 await output_queue.put(exc)
 
-        input_task = asyncio.create_task(read_inputs())
+        async with self._converse_lock:
+            if self._active_converse is not None:
+                prior = self._active_converse
+                logger.info(
+                    "Preempting active Converse generation %s with %s",
+                    prior.generation_id,
+                    first.start.generation_id,
+                )
+                prior_already_cancelled = prior.cancel_event.is_set()
+                prior.cancel_event.set()
+                if not prior_already_cancelled:
+                    self._speaker.stop()
+                if not prior.input_task.done():
+                    prior.input_task.cancel()
+                if not prior.generation_task.done():
+                    prior.generation_task.cancel()
+                await asyncio.gather(
+                    prior.input_task, prior.generation_task, return_exceptions=True
+                )
+                self._active_converse = None
+
+            self._speaker.reset()
+            generation_task = asyncio.create_task(
+                self._run_generation(first.start, output_queue, cancel_event)
+            )
+            generation_task.add_done_callback(lambda _: output_queue.put_nowait(None))
+            input_task = asyncio.create_task(read_inputs())
+            active = _ActiveConverse(
+                generation_id=first.start.generation_id,
+                cancel_event=cancel_event,
+                generation_task=generation_task,
+                input_task=input_task,
+            )
+            self._active_converse = active
+
+        await context.send_initial_metadata(())
+
+        sent_complete = False
         try:
             while True:
                 item = await output_queue.get()
+                if item is None:
+                    if not sent_complete:
+                        yield kaguya_pb2.TalkerOutput(
+                            seq=1,
+                            generation_id=first.start.generation_id,
+                            response_complete=kaguya_pb2.ResponseComplete(
+                                was_interrupted=True,
+                            ),
+                        )
+                    return
                 if isinstance(item, Exception):
                     raise item
                 yield item
                 if item.HasField("response_complete"):
+                    sent_complete = True
                     return
         except asyncio.CancelledError:
+            was_cancelled = cancel_event.is_set()
             cancel_event.set()
+            if self._active_converse is active and not was_cancelled:
+                self._speaker.stop()
         finally:
-            input_task.cancel()
+            if not input_task.done():
+                input_task.cancel()
             if not generation_task.done():
                 generation_task.cancel()
             await asyncio.gather(input_task, generation_task, return_exceptions=True)
+            if self._active_converse is active:
+                self._active_converse = None
 
     async def _run_generation(
         self,
         ctx: kaguya_pb2.GenerationStart,
-        output_queue: asyncio.Queue,
+        output_queue: asyncio.Queue[kaguya_pb2.TalkerOutput | Exception | None],
         cancel_event: asyncio.Event,
     ) -> None:
         seq = 0
@@ -170,6 +230,9 @@ class TalkerServiceServicer(kaguya_pb2_grpc.TalkerServiceServicer):
 
                 sentence = detector.feed(token)
                 if sentence is not None:
+                    if cancel_event.is_set():
+                        was_interrupted = True
+                        break
                     sentence_count += 1
                     for out in _emit_sentence(
                         sentence, self._identity, self._speaker, seq, generation_id
@@ -185,13 +248,19 @@ class TalkerServiceServicer(kaguya_pb2_grpc.TalkerServiceServicer):
             was_interrupted = was_interrupted or cancel_event.is_set()
             if not was_interrupted:
                 remainder = detector.flush()
-                if remainder and sentence_count < self._config.max_response_sentences:
+                if (
+                    remainder
+                    and not cancel_event.is_set()
+                    and sentence_count < self._config.max_response_sentences
+                ):
                     for out in _emit_sentence(
                         remainder, self._identity, self._speaker, seq, generation_id
                     ):
                         seq = out.seq
                         await output_queue.put(out)
 
+        except asyncio.CancelledError:
+            was_interrupted = True
         except ConnectionError as exc:
             logger.error("LLM connection failed: %s", exc)
             was_interrupted = True
@@ -200,7 +269,7 @@ class TalkerServiceServicer(kaguya_pb2_grpc.TalkerServiceServicer):
             was_interrupted = True
 
         seq += 1
-        await output_queue.put(
+        output_queue.put_nowait(
             kaguya_pb2.TalkerOutput(
                 seq=seq,
                 generation_id=generation_id,
@@ -245,6 +314,17 @@ class TalkerServiceServicer(kaguya_pb2_grpc.TalkerServiceServicer):
         return kaguya_pb2.PersonaAck()
 
     async def close(self) -> None:
+        if self._active_converse is not None:
+            prior = self._active_converse
+            prior.cancel_event.set()
+            if not prior.input_task.done():
+                prior.input_task.cancel()
+            if not prior.generation_task.done():
+                prior.generation_task.cancel()
+            await asyncio.gather(
+                prior.input_task, prior.generation_task, return_exceptions=True
+            )
+            self._active_converse = None
         self._speaker.stop()
         await self._llm.close()
 
@@ -272,6 +352,7 @@ async def _validate_prompt_context(
 async def _validate_generation_start(
     start: kaguya_pb2.GenerationStart, context: grpc.aio.ServicerContext
 ) -> None:
+    # generation_id is an opaque, non-empty string; receivers must not parse or constrain its format.
     if not start.generation_id.strip():
         await context.abort(
             grpc.StatusCode.INVALID_ARGUMENT, "GenerationStart requires generation_id"

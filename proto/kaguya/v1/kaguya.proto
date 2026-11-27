@@ -102,7 +102,8 @@ message FinalTranscript {
 // Gateway = client, Talker = server
 
 service TalkerService {
-  // Bidi: Gateway sends context + inline barge-in; Talker streams output
+  // Bidi: Gateway sends context + inline barge-in; Talker streams output.
+  // At most one Converse is active at a time; a valid new Converse preempts the prior one.
   rpc Converse(stream TalkerInput) returns (stream TalkerOutput);
 
   // Between-generation operations (unary, no need for bidi)
@@ -137,6 +138,7 @@ message ActiveTask {
 
 message GenerationStart {
   SessionRef session = 1;
+  // Opaque, non-empty generation identifier; receivers must not validate its format.
   string generation_id = 2;
   int64 timestamp_ms = 3;
   PromptContext prompt_context = 4;
@@ -183,7 +185,7 @@ message RetrievalResult {
 
 message TalkerOutput {
   uint32 seq = 1;
-  // Required on every output; echoes the GenerationStart accepted by this RPC.
+  // Required on every output; opaque, non-empty string echoing the accepted GenerationStart.
   string generation_id = 2;
   oneof payload {
     ResponseStarted response_started = 3;

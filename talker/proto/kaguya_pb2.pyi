@@ -445,6 +445,7 @@ class GenerationStart(_message.Message):
     SILENCE_FIELD_NUMBER: _builtins.int
     REASONER_FAILURE_FIELD_NUMBER: _builtins.int
     generation_id: _builtins.str
+    """Opaque, non-empty generation identifier; receivers must not validate its format."""
     timestamp_ms: _builtins.int
     @_builtins.property
     def session(self) -> Global___SessionRef: ...
@@ -640,7 +641,7 @@ class TalkerOutput(_message.Message):
     BARGE_IN_ACK_FIELD_NUMBER: _builtins.int
     seq: _builtins.int
     generation_id: _builtins.str
-    """Required on every output; echoes the GenerationStart accepted by this RPC."""
+    """Required on every output; opaque, non-empty string echoing the accepted GenerationStart."""
     @_builtins.property
     def response_started(self) -> Global___ResponseStarted: ...
     @_builtins.property
