@@ -12,7 +12,6 @@ const MAX_TELEMETRY_EVENTS: usize = 10_000;
 const AGGREGATOR_QUEUE_CAP: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct TelemetryEvent {
     pub id: u64,
     pub timestamp: String,
@@ -33,7 +32,7 @@ pub struct TelemetryEvent {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct IncomingTelemetryEvent {
     pub source: String,
     pub kind: String,
@@ -54,7 +53,6 @@ pub struct TelemetryCorrelation {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct TelemetryMetrics {
     pub total_events: u64,
     pub events_by_kind: BTreeMap<String, u64>,
@@ -65,7 +63,6 @@ pub struct TelemetryMetrics {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct RagMetrics {
     pub retrievals: u64,
     pub hits: u64,
@@ -76,7 +73,6 @@ pub struct RagMetrics {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct TalkerMetrics {
     pub dispatches: u64,
     pub first_outputs: u64,
@@ -88,7 +84,6 @@ pub struct TalkerMetrics {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct SandboxMetrics {
     pub executions: u64,
     pub timeouts: u64,
@@ -99,7 +94,6 @@ pub struct SandboxMetrics {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ProcessMetrics {
     pub samples: u64,
     pub last_sample_id: Option<u64>,
@@ -387,9 +381,10 @@ mod tests {
 
         assert_eq!(event.id, 1);
         let serialized = serde_json::to_value(&event).unwrap();
-        assert_eq!(serialized["sessionId"], "session");
-        assert_eq!(serialized["generationId"], "generation");
-        assert!(serialized.get("conversationId").is_none());
+        assert_eq!(serialized["session_id"], "session");
+        assert_eq!(serialized["generation_id"], "generation");
+        assert!(serialized.get("sessionId").is_none());
+        assert!(serialized.get("conversation_id").is_none());
         assert_eq!(hub.since(0).len(), 1);
         assert_eq!(rx.recv().await.unwrap().kind, "rag.retrieve.completed");
 
@@ -399,6 +394,11 @@ mod tests {
         assert_eq!(metrics.rag.retrievals, 1);
         assert_eq!(metrics.rag.hits, 1);
         assert_eq!(metrics.rag.last_duration_ms, Some(12));
+        let metrics_json = serde_json::to_value(&metrics).unwrap();
+        assert_eq!(metrics_json["total_events"], 1);
+        assert_eq!(metrics_json["rag"]["last_duration_ms"], 12);
+        assert_eq!(metrics_json["rag"]["last_fused_hits"], 3);
+        assert!(metrics_json.get("totalEvents").is_none());
     }
 
     #[tokio::test]
@@ -458,5 +458,10 @@ mod tests {
         assert_eq!(metrics.process.last_total_rss_bytes, 70);
         assert_eq!(metrics.process.peak_total_rss_bytes, 300);
         assert_eq!(metrics.process.peak_process_rss_bytes, 200);
+        let metrics_json = serde_json::to_value(&metrics).unwrap();
+        assert_eq!(metrics_json["process"]["last_sample_id"], 2);
+        assert_eq!(metrics_json["process"]["last_total_rss_bytes"], 70);
+        assert_eq!(metrics_json["process"]["peak_total_rss_bytes"], 300);
+        assert_eq!(metrics_json["process"]["peak_process_rss_bytes"], 200);
     }
 }

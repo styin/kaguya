@@ -255,7 +255,7 @@ function composeConsoleStatus(
     managed: true,
     status: appStatusToProcessStatus(app),
     group: "app",
-    blockedBy: runningStandalone,
+    blocked_by: runningStandalone,
     children: appActive
       ? app.processes.map((process) => ({
           name: process.name,
@@ -263,7 +263,7 @@ function composeConsoleStatus(
           kind: "process",
           status: process.status,
           pid: process.pid ?? null,
-          exitCode: process.exitCode ?? null,
+          exit_code: process.exit_code ?? null,
         }))
       : [],
   };
@@ -377,13 +377,13 @@ class StandaloneManager {
         managed: true,
         status: process.status,
         group: "standalone",
-        blockedBy:
+        blocked_by:
           appActive && process.status !== "running" ? ["kaguya_app"] : [],
         pid: process.child?.pid,
-        exitCode: process.exitCode,
+        exit_code: process.exitCode,
       };
       if (process.startedAt && process.child) {
-        info.uptimeSecs = Math.floor((Date.now() - process.startedAt) / 1000);
+        info.uptime_secs = Math.floor((Date.now() - process.startedAt) / 1000);
       }
       return info;
     });

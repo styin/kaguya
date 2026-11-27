@@ -33,10 +33,10 @@ An end-to-end telemetry test should prove four things:
 
 Useful correlation fields:
 
-- `instance_id` / `session_id`: the configured pair; serialized as `instanceId` / `sessionId` in the HTTP telemetry envelope.
-- `generation_id`: the Talker generation, serialized as `generationId` when applicable.
-- `request_id`: the tool call, serialized as `requestId` when applicable.
-- `allocation_id`: the sandbox allocation, serialized as `allocationId` when applicable.
+- `instance_id` / `session_id`: the configured pair in the HTTP telemetry envelope.
+- `generation_id`: the Talker generation when applicable.
+- `request_id`: the tool call when applicable.
+- `allocation_id`: the sandbox allocation when applicable.
 - `tool`, `backend`, `handle`: operation-specific log/event fields.
 
 Gateway telemetry ingress requires its configured instance/session pair. Missing
@@ -108,25 +108,25 @@ if ($LASTEXITCODE -ne 0) { throw "Gateway deployment validation failed" }
 $instanceId = $deployment.instance.instance_id
 $sessionId = $deployment.instance.default_session_id
 $acquireBody = @{
-  instanceId = $instanceId
-  sessionId = $sessionId
-  allocationId = [guid]::NewGuid().ToString()
+  instance_id = $instanceId
+  session_id = $sessionId
+  allocation_id = [guid]::NewGuid().ToString()
 } | ConvertTo-Json -Compress
 $acquired = Invoke-RestMethod "$base/api/sandbox/acquire" `
   -Method POST -ContentType "application/json" -Body $acquireBody
 if (-not $acquired.handle) { throw $acquired.error }
 
 $body = @{
-  instanceId = $instanceId
-  sessionId = $sessionId
-  requestId = [guid]::NewGuid().ToString()
-  argsJson = '{"language":"python","code":"print(\"telemetry-smoke-ok\")"}'
+  instance_id = $instanceId
+  session_id = $sessionId
+  request_id = [guid]::NewGuid().ToString()
+  args_json = '{"language":"python","code":"print(\"telemetry-smoke-ok\")"}'
 } | ConvertTo-Json -Compress
 $executed = Invoke-RestMethod "$base/api/sandbox/$($acquired.handle)/execute" `
   -Method POST -ContentType "application/json" -Body $body
 $executed.content | ConvertFrom-Json
 
-$releaseBody = @{ instanceId = $instanceId; sessionId = $sessionId } | ConvertTo-Json -Compress
+$releaseBody = @{ instance_id = $instanceId; session_id = $sessionId } | ConvertTo-Json -Compress
 Invoke-RestMethod "$base/api/sandbox/$($acquired.handle)" `
   -Method DELETE -ContentType "application/json" -Body $releaseBody
 ```
@@ -140,8 +140,8 @@ Expected result:
 - `/api/metrics/snapshot` increments `sandbox.executions`;
 - after app processes are started, `/api/telemetry/events` includes
   `process.resource.sample` events for managed PIDs;
-- `/api/metrics/snapshot` exposes `process.lastTotalRssBytes`,
-  `process.lastTotalCpuPercent`, and process RSS peaks;
+- `/api/metrics/snapshot` exposes `process.last_total_rss_bytes`,
+  `process.last_total_cpu_percent`, and process RSS peaks;
 - log entries include a `level` field when the line contains a recognizable
   level token such as `INFO`, `WARN`, `WARNING`, `ERROR`, `DEBUG`, or `TRACE`.
 
@@ -192,8 +192,8 @@ curl.exe -N http://127.0.0.1:3001/api/logs/stream
 When a `sandbox_exec` tool request is triggered by Gateway, the log stream
 should show the same `request_id` at Gateway dispatch and
 the matching `handle`/`backend` at sandbox execution. Raw telemetry adds the
-configured `instanceId`/`sessionId`, the execution's `requestId` and `allocationId`,
-and (for generation/RAG events) `generationId` where applicable. There is no
+configured `instance_id`/`session_id`, the execution's `request_id` and `allocation_id`,
+and (for generation/RAG events) `generation_id` where applicable. There is no
 separate conversation identity or duplicate session alias.
 
 The telemetry stream should also show:

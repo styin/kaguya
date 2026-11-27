@@ -166,7 +166,7 @@ stages below.
 | Stage | Focus | Main prerequisites | Status |
 | --- | --- | --- | --- |
 | R0 | Structural extraction and documentation alignment | Existing baseline | Complete for this extraction; Windows checks passed; R8 responsiveness/live/cross-host acceptance remains open |
-| R1 | Instance/session identity; `turn*` deprecation; generation correctness; persistence & provenance; configuration foundation | R0 | R1a implemented; R1b complete; R1a host/deployment acceptance and post-R1b wire `snake_case` cleanup → generation correctness → R1c → R1d remain |
+| R1 | Instance/session identity; `turn*` deprecation; generation correctness; persistence & provenance; configuration foundation | R0 | R1a implemented; R1b and wire `snake_case` cleanup complete; R1a host/deployment acceptance and generation correctness → R1c → R1d remain |
 | R2 | Policy management | R1 identity and R1d deployment policy foundation | Pending |
 | R3 | Task management and lifecycle | R1; R2 approval semantics | Volatile delegation precursor only |
 | R4 | Workspace management and lifecycle | R1/R3 association contracts | Configured-root precursor only |

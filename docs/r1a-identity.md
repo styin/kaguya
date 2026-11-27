@@ -185,7 +185,7 @@ a process:
 
 Supervisor reads and validates its pair before launch, passes it to
 `SupervisorApp::new`, and serves exactly that scope. Its HTTP adapters keep
-flat `instanceId` / `sessionId` fields and check them in each sandbox and
+flat `instance_id` / `session_id` fields and check them in each sandbox and
 telemetry handler (`require_scope`). `/api/sandbox/status` reports the served
 pair; Gateway compares it at startup and stops on a mismatch. An unreachable
 Supervisor only disables the sandbox tool. The Python `InstanceSessionBinding`

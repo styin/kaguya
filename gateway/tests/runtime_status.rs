@@ -107,6 +107,12 @@ async fn supervisor_exposes_gateway_snapshot_and_capability_children() {
         .find(|process| process["name"] == "voice_stack")
         .unwrap();
     assert_eq!(voice["status"], "running");
+    assert_eq!(voice["restart_policy"], "never");
+    assert_eq!(voice["restart_count"], 0);
+    assert_eq!(voice["restart_exhausted"], false);
+    assert_eq!(voice["blocked_by"], serde_json::json!([]));
+    assert!(voice.get("restartPolicy").is_none());
+    assert!(voice.get("blockedBy").is_none());
     let children = voice["children"].as_array().unwrap();
     assert_eq!(children.len(), 2);
     let talker = children

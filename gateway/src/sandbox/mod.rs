@@ -25,7 +25,6 @@ struct AllocationLease {
 }
 
 #[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct StatusResponse {
     enabled: bool,
     backend: String,
@@ -34,7 +33,6 @@ struct StatusResponse {
 }
 
 #[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
 struct AcquireRequest<'a> {
     instance_id: &'a str,
     session_id: &'a str,
@@ -48,7 +46,6 @@ struct AcquireResponse {
 }
 
 #[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
 struct ExecuteRequest<'a> {
     instance_id: &'a str,
     session_id: &'a str,
@@ -57,7 +54,6 @@ struct ExecuteRequest<'a> {
 }
 
 #[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
 struct ReleaseRequest<'a> {
     instance_id: &'a str,
     session_id: &'a str,

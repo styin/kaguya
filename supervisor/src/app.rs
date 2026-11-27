@@ -95,7 +95,6 @@ pub enum AppLifecycleState {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct AppStatusResponse {
     pub state: AppLifecycleState,
     pub processes: Vec<ProcessInfo>,
@@ -103,7 +102,6 @@ pub struct AppStatusResponse {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ProcessInfo {
     pub name: String,
     pub label: String,
@@ -130,7 +128,6 @@ pub enum ProcessStatus {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct RuntimeChildInfo {
     pub name: String,
     pub label: String,

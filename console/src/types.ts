@@ -89,7 +89,7 @@ export interface RuntimeChildInfo {
   status: ProcessStatus;
   readiness?: RuntimeReadiness;
   pid?: number | null;
-  exitCode?: number | null;
+  exit_code?: number | null;
 }
 
 export interface ProcessInfo {
@@ -99,12 +99,13 @@ export interface ProcessInfo {
   status: ProcessStatus;
   group?: string;
   conflicts?: string[];
-  blockedBy?: string[];
+  blocked_by?: string[];
   pid?: number;
-  uptimeSecs?: number;
-  exitCode?: number | null;
-  restartPolicy?: RestartPolicy;
-  restartCount?: number;
+  uptime_secs?: number;
+  exit_code?: number | null;
+  restart_policy?: RestartPolicy;
+  restart_count?: number;
+  restart_exhausted?: boolean;
   children?: RuntimeChildInfo[];
 }
 
