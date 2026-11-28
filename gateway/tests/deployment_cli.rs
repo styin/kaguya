@@ -496,3 +496,42 @@ fn selection_rejects_an_existing_file_as_portable_root_without_writes() {
         assert_eq!(snapshot(&fixture.root), before);
     }
 }
+
+#[test]
+fn read_only_diagnostics_do_not_delete_stale_staging_dirs_and_init_cleans_them() {
+    let fixture = Fixture::new();
+    let instances_dir = fixture.portable.join("instances");
+    let stale_dir = instances_dir.join(".staging-deadbeef-1234");
+    fs::create_dir_all(&stale_dir).unwrap();
+    fs::write(stale_dir.join(".init.lock"), b"").unwrap();
+    fs::write(stale_dir.join("instance.toml"), b"broken partial").unwrap();
+
+    let before = snapshot(&fixture.root);
+    let dry_run = successful_json(fixture.invoke("init-instance", &["--dry-run"]));
+    assert_eq!(dry_run["dry_run"], true);
+    assert_eq!(
+        snapshot(&fixture.root),
+        before,
+        "dry-run must preserve stale staging directories"
+    );
+
+    for operation in ["show-config", "validate-config"] {
+        assert!(!fixture.invoke(operation, &[]).status.success());
+        assert_eq!(
+            snapshot(&fixture.root),
+            before,
+            "failed {operation} must not touch stale staging directories"
+        );
+    }
+
+    let initialized = successful_json(fixture.invoke("init-instance", &["--profile", "direct"]));
+    let published_dir = json_path(&initialized["instance_directory"]);
+    assert!(
+        !stale_dir.exists(),
+        "init-instance must clean up unlocked stale staging directories"
+    );
+    assert!(published_dir.join("instance.toml").is_file());
+    assert!(published_dir.join("SOUL.md").is_file());
+    assert!(published_dir.join("IDENTITY.md").is_file());
+    assert!(!published_dir.join(".init.lock").exists());
+}

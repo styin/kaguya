@@ -13,6 +13,8 @@ use crate::deployment::{toml_error, validate_manifest_location, DeploymentSelect
 use kaguya_protocol::session_scope::SessionScope;
 
 const SCHEMA_VERSION: u32 = 1;
+const STAGING_PREFIX: &str = ".staging-";
+const INIT_LOCK_FILE: &str = ".init.lock";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -167,6 +169,19 @@ pub fn load_required(selection: &DeploymentSelection) -> Result<InstanceLease> {
     acquire_locks(identity, paths)
 }
 
+fn copy_file_durable(source: &Path, target: &Path) -> Result<()> {
+    let mut input = File::open(source)
+        .with_context(|| format!("failed to open source file: {}", source.display()))?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+        .with_context(|| format!("failed to create staged file: {}", target.display()))?;
+    std::io::copy(&mut input, &mut output)?;
+    output.sync_all()?;
+    Ok(())
+}
+
 fn copy_db(source: &Path, target: &Path) -> Result<()> {
     if !source.try_exists()? {
         return Ok(());
@@ -177,11 +192,128 @@ fn copy_db(source: &Path, target: &Path) -> Result<()> {
     let connection =
         rusqlite::Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     connection.execute("VACUUM main INTO ?1", [destination])?;
+    drop(connection);
+    let synced = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(target)
+        .with_context(|| {
+            format!(
+                "failed to open staged database for sync: {}",
+                target.display()
+            )
+        })?;
+    synced.sync_all()?;
     Ok(())
 }
 
-/// Publish after preparing persona and SQLite data. Failed writes never mint a
-/// replacement identity as recovery. Interruption recovery is a pre-R1c gate.
+fn fsync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
+/// Remove unlocked `.staging-*` directories left behind by interrupted `init-instance`
+/// or `fork-instance` runs. Must never be called by read-only diagnostic commands.
+fn cleanup_stale_staging_dirs(instances_dir: &Path) -> Result<()> {
+    if !instances_dir.try_exists()? {
+        return Ok(());
+    }
+    for entry in fs::read_dir(instances_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(STAGING_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.join(INIT_LOCK_FILE));
+        let Ok(file) = lock_file else {
+            continue;
+        };
+        if file.try_lock().is_err() {
+            // Another init/fork process actively owns this staging directory.
+            continue;
+        }
+        // Release the handle before removing the directory so Windows NTFS does not reject deletion.
+        drop(file);
+        fs::remove_dir_all(&path).with_context(|| {
+            format!(
+                "failed to clean up stale staging directory: {}",
+                path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+struct StagingDir {
+    path: PathBuf,
+    lock: Option<File>,
+    published: bool,
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        if !self.published {
+            self.lock.take();
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn verify_staged_directory(
+    staging_dir: &Path,
+    expected: &InstanceIdentity,
+    expect_db: bool,
+) -> Result<()> {
+    let manifest = staging_dir.join("instance.toml");
+    let content = fs::read_to_string(&manifest).with_context(|| {
+        format!(
+            "staged instance manifest missing or unreadable: {}",
+            manifest.display()
+        )
+    })?;
+    let loaded: InstanceIdentity = toml::from_str(&content)
+        .map_err(|error| toml_error("staged instance manifest", &content, &error))?;
+    loaded.validate()?;
+    if loaded != *expected {
+        bail!("staged instance failed identity readback");
+    }
+    readable_file(&staging_dir.join("SOUL.md"), "staged instance SOUL.md")?;
+    readable_file(
+        &staging_dir.join("IDENTITY.md"),
+        "staged instance persona IDENTITY.md",
+    )?;
+    if expect_db {
+        let staged_db = staging_dir.join("kaguya.db");
+        readable_file(&staged_db, "staged instance RAG database")?;
+        let conn = rusqlite::Connection::open_with_flags(
+            &staged_db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let _: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
+    }
+    Ok(())
+}
+
+/// Stage persona files, manifest, and optional SQLite snapshot in a sibling
+/// `.staging-<instance_id>-<nonce>` directory guarded by `.init.lock`, fsync
+/// every file, verify readback inside staging, then atomically publish via
+/// `fs::rename`. Failed writes never mint a replacement identity as recovery.
 fn create_instance(
     selection: &DeploymentSelection,
     identity: InstanceIdentity,
@@ -191,37 +323,80 @@ fn create_instance(
 ) -> Result<(InstanceIdentity, PathBuf)> {
     readable_file(soul, "persona SOUL.md source")?;
     readable_file(persona, "persona IDENTITY.md source")?;
-    if let Some(db) = db {
-        if db.try_exists()? {
-            readable_file(db, "RAG snapshot source")?;
+    let expect_db = match db {
+        Some(db_path) if db_path.try_exists()? => {
+            readable_file(db_path, "RAG snapshot source")?;
+            true
         }
+        _ => false,
+    };
+    let instances_dir = selection.portable_root.join("instances");
+    let final_dir = instances_dir.join(&identity.instance_id);
+    let manifest = final_dir.join("instance.toml");
+    let _paths = InstancePaths::from_manifest(&manifest, &identity)?;
+    if final_dir.try_exists()? {
+        bail!(
+            "new instance directory already exists: {}",
+            final_dir.display()
+        );
     }
-    let directory = selection
-        .portable_root
-        .join("instances")
-        .join(&identity.instance_id);
-    let manifest = directory.join("instance.toml");
-    let paths = InstancePaths::from_manifest(&manifest, &identity)?;
-    fs::create_dir_all(
-        directory
-            .parent()
-            .context("instance directory has no parent")?,
-    )?;
-    fs::create_dir(&directory)
-        .context("new instance directory already exists or cannot be created")?;
-    fs::copy(soul, &paths.soul)?;
-    fs::copy(persona, &paths.persona_identity)?;
-    if let Some(db) = db {
-        copy_db(db, &paths.rag_db)?;
-    }
-    let mut output = OpenOptions::new()
+
+    fs::create_dir_all(&instances_dir)?;
+    cleanup_stale_staging_dirs(&instances_dir)?;
+
+    let staging_path = instances_dir.join(format!(
+        "{STAGING_PREFIX}{}-{}",
+        identity.instance_id,
+        Uuid::new_v4().simple()
+    ));
+    fs::create_dir(&staging_path)
+        .context("staging directory already exists or cannot be created")?;
+    let lock_path = staging_path.join(INIT_LOCK_FILE);
+    let lock_file = OpenOptions::new()
+        .read(true)
         .write(true)
         .create_new(true)
-        .open(&manifest)?;
-    use std::io::Write;
-    output.write_all(toml::to_string(&identity)?.as_bytes())?;
-    output.sync_all()?;
-    drop(output);
+        .open(&lock_path)?;
+    lock_file
+        .try_lock()
+        .context("failed to acquire staging initialization lock")?;
+    let mut staging = StagingDir {
+        path: staging_path,
+        lock: Some(lock_file),
+        published: false,
+    };
+
+    copy_file_durable(soul, &staging.path.join("SOUL.md"))?;
+    copy_file_durable(persona, &staging.path.join("IDENTITY.md"))?;
+    if expect_db {
+        if let Some(db_path) = db {
+            copy_db(db_path, &staging.path.join("kaguya.db"))?;
+        }
+    }
+
+    let staged_manifest = staging.path.join("instance.toml");
+    {
+        use std::io::Write;
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged_manifest)?;
+        output.write_all(toml::to_string(&identity)?.as_bytes())?;
+        output.sync_all()?;
+    }
+
+    verify_staged_directory(&staging.path, &identity, expect_db)?;
+
+    // Drop the lock handle and remove `.init.lock` before atomic publication so it
+    // never lands in `<uuid>/` and Windows NTFS permits renaming the directory.
+    staging.lock.take();
+    fs::remove_file(&lock_path)?;
+    fsync_dir(&staging.path)?;
+
+    fs::rename(&staging.path, &final_dir).context("failed to publish staged instance directory")?;
+    staging.published = true;
+    fsync_dir(&instances_dir)?;
+
     let verified = inspect(&manifest)?;
     if verified.0 != identity {
         bail!("created instance failed identity readback");
@@ -402,5 +577,117 @@ mod tests {
         let dir = instance_lock_dir().unwrap();
         assert!(dir.ends_with(Path::new("kaguya").join("instance-locks")));
         assert!(!dir.starts_with(std::env::temp_dir()));
+    }
+
+    #[test]
+    fn init_and_fork_clean_unlocked_staging_dirs_and_preserve_locked_staging_dirs() {
+        let root = std::env::temp_dir().join(format!("kaguya staging {}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("gateway.toml"), "# component fixture").unwrap();
+        fs::write(root.join("soul.md"), "original soul").unwrap();
+        fs::write(root.join("persona.md"), "original persona identity").unwrap();
+        let mut config = GatewayConfig::default();
+        config.files.soul_path = root.join("soul.md");
+        config.files.identity_path = root.join("persona.md");
+        let selection = deployment(&root, None);
+
+        let instances_dir = selection.portable_root.join("instances");
+        fs::create_dir_all(&instances_dir).unwrap();
+        let stale = instances_dir.join(format!("{STAGING_PREFIX}stale-1111"));
+        fs::create_dir(&stale).unwrap();
+        fs::write(stale.join(INIT_LOCK_FILE), b"").unwrap();
+        fs::write(stale.join("partial.tmp"), b"interrupted").unwrap();
+
+        let active = instances_dir.join(format!("{STAGING_PREFIX}active-2222"));
+        fs::create_dir(&active).unwrap();
+        let active_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(active.join(INIT_LOCK_FILE))
+            .unwrap();
+        active_lock.try_lock().unwrap();
+
+        // Read-only precondition check must never touch staging directories.
+        check_init(&selection, &config).unwrap();
+        assert!(stale.exists());
+        assert!(active.exists());
+
+        let (identity, manifest) = init_instance(&selection, &config).unwrap();
+        let instance_dir = manifest.parent().unwrap();
+        assert!(
+            !stale.exists(),
+            "unlocked stale staging dir must be cleaned"
+        );
+        assert!(active.exists(), "locked staging dir must be preserved");
+        assert!(!instance_dir.join(INIT_LOCK_FILE).exists());
+        assert!(!instance_dir.join("kaguya.db").exists());
+
+        // Fork must likewise clean any unlocked stale staging dir while preserving locked ones.
+        let selected = deployment(
+            &root,
+            Some(&format!("instances/{}/instance.toml", identity.instance_id)),
+        );
+        let stale_fork = instances_dir.join(format!("{STAGING_PREFIX}fork-stale-3333"));
+        fs::create_dir(&stale_fork).unwrap();
+        fs::write(stale_fork.join(INIT_LOCK_FILE), b"").unwrap();
+        assert!(inspect(selected.require_manifest().unwrap()).is_ok());
+        assert!(stale_fork.exists());
+
+        let (_, forked_manifest) = fork_instance(&selected).unwrap();
+        assert!(!stale_fork.exists());
+        assert!(active.exists());
+        assert!(!forked_manifest
+            .parent()
+            .unwrap()
+            .join(INIT_LOCK_FILE)
+            .exists());
+
+        drop(active_lock);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_staged_creation_leaves_no_partial_instance_or_staging_dir() {
+        let root = std::env::temp_dir().join(format!("kaguya stage-fail {}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("gateway.toml"), "# component fixture").unwrap();
+        fs::write(root.join("soul.md"), "soul").unwrap();
+        fs::write(root.join("persona.md"), "persona").unwrap();
+        // Invalid SQLite content forces `copy_db` to fail inside staging.
+        fs::write(root.join("corrupt.db"), b"not a sqlite file").unwrap();
+        let selection = deployment(&root, None);
+        let fixed = InstanceIdentity::new();
+        let instances_dir = selection.portable_root.join("instances");
+
+        let err = create_instance(
+            &selection,
+            fixed.clone(),
+            &root.join("soul.md"),
+            &root.join("persona.md"),
+            Some(&root.join("corrupt.db")),
+        )
+        .unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert!(!instances_dir.join(&fixed.instance_id).exists());
+        let entries: Vec<_> = fs::read_dir(&instances_dir).unwrap().collect();
+        assert!(
+            entries.is_empty(),
+            "failed staged creation must leave zero published or staging directories"
+        );
+
+        // Missing source fails before creating any directories.
+        let missing_fixed = InstanceIdentity::new();
+        assert!(create_instance(
+            &selection,
+            missing_fixed.clone(),
+            &root.join("missing.md"),
+            &root.join("persona.md"),
+            None,
+        )
+        .is_err());
+        assert!(!instances_dir.join(&missing_fixed.instance_id).exists());
+
+        fs::remove_dir_all(root).unwrap();
     }
 }
