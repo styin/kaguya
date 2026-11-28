@@ -1,32 +1,65 @@
 // Ingress: browser → Gateway
-export type TextMessage = { type: "text"; content: string };
+export type TextMessage = { type: "text"; content: string; client_msg_id?: string };
 export type ControlMessage = { type: "control"; command: "stop" | "shutdown" };
 export type IngressMessage = TextMessage | ControlMessage;
+
+export type TriggerRef = { id: string; kind: string };
+export type UserInputChannel = "voice" | "typed";
+export type GenerationOutcome = "completed" | "interrupted" | "failed" | "abandoned";
 
 // Egress: Gateway → browser
 export type SessionInitEvent = {
   event_type: "session_init";
   data: { instance_id: string; session_id: string };
 };
-export type SentenceEvent = { event_type: "sentence"; data: { generation_id: string; text: string } };
-export type EmotionEvent = { event_type: "emotion"; data: { generation_id: string; emotion: string } };
+export type SentenceEvent = {
+  event_type: "sentence";
+  data: { generation_id: string; text: string };
+};
+export type EmotionEvent = {
+  event_type: "emotion";
+  data: { generation_id: string; emotion: string };
+};
 export type ResponseStartedEvent = {
   event_type: "response_started";
-  data: { generation_id: string };
+  data: { seq: number; generation_id: string; triggered_by: TriggerRef[] };
 };
 export type ResponseCompleteEvent = {
   event_type: "response_complete";
-  data: { generation_id: string; interrupted: boolean };
+  data: { seq: number; generation_id: string; interrupted: boolean };
 };
-// Echo of voice transcripts so the UI can render them as user messages.
-// Typed prompts are added locally by the input form and are NOT echoed.
 export type UserInputEvent = {
   event_type: "user_input";
-  data: { text: string };
+  data: { seq: number; input_id: string; text: string; channel: UserInputChannel };
+};
+export type ReplayUserInputEntry = {
+  kind: "user_input";
+  seq: number;
+  input_id: string;
+  text: string;
+  channel: UserInputChannel;
+  created_at_ms: number;
+};
+export type ReplayGenerationEntry = {
+  kind: "generation";
+  seq: number;
+  generation_id: string;
+  triggered_by: TriggerRef[];
+  content: string | null;
+  emotions: string[];
+  outcome: GenerationOutcome | null;
+  created_at_ms: number;
+  completed_at_ms: number | null;
+};
+export type ReplayEntry = ReplayUserInputEntry | ReplayGenerationEntry;
+export type TranscriptReplayEvent = {
+  event_type: "transcript_replay";
+  data: { up_to_seq: number; entries: ReplayEntry[] };
 };
 
 export type EgressMessage =
   | SessionInitEvent
+  | TranscriptReplayEvent
   | SentenceEvent
   | EmotionEvent
   | ResponseStartedEvent
@@ -43,33 +76,38 @@ export type EgressMessage =
 // Microphone audio bypasses the event log.
 
 export type WsEvent =
-  | { kind: "ws_in";     ts: number; msg: EgressMessage }
-  | { kind: "ws_out";    ts: number; msg: IngressMessage };
+  | { kind: "ws_in";  ts: number; msg: EgressMessage }
+  | { kind: "ws_out"; ts: number; msg: IngressMessage };
 
 // ─── Transcript projection (derived) ─────────────────────────────────
 //
-// Computed by `selectTranscript()` over the event log; never stored directly.
-// Each `response_started` opens a generation entry; `sentence`/`emotion`
-// append; `response_complete` closes it. User input entries come from
-// `user_input` (voice) or `ws_out` text sends (typed prompts).
+// Computed by `selectTranscript()` over server-authoritative `ws_in` events
+// (`transcript_replay`, `user_input`, `response_started`, `sentence`,
+// `emotion`, `response_complete`); `ws_out` text messages do not fabricate
+// unpersisted user rows.
 
 export type Sentence = { text: string; ts: number };
 
 export type GenerationEntry = {
   kind: "assistant";
+  seq: number;
   generation_id: string;
+  triggered_by: TriggerRef[];
   started_at: number;
   complete_at: number | null;
   interrupted: boolean;
+  outcome: GenerationOutcome | null;
   sentences: Sentence[];
   emotion?: string;
 };
 
 export type InputEntry = {
   kind: "user";
+  input_id: string;
+  seq: number;
   ts: number;
   text: string;
-  source: "voice" | "typed";
+  channel: UserInputChannel;
 };
 
 export type TranscriptEntry = GenerationEntry | InputEntry;

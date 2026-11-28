@@ -72,10 +72,19 @@ pub struct ActiveTask {
     pub description: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct LiveReplayMeta {
+    pub seq: Option<u64>,
+    pub generation_id: Option<String>,
+    pub is_duplicate_echo: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetadataEvent {
     pub event_type: String,
     pub data: serde_json::Value,
+    #[serde(skip, default)]
+    pub replay_meta: LiveReplayMeta,
 }
 
 /// What kind of round triggered the active Talker dispatch?

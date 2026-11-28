@@ -111,8 +111,13 @@ impl<'a> ActionExecutor<'a> {
             }
 
             // ── Output routing ──
-            PipelineAction::SendResponseStarted { generation_id } => {
-                self.output.send_response_started(&generation_id);
+            PipelineAction::SendResponseStarted {
+                seq,
+                generation_id,
+                triggered_by,
+            } => {
+                self.output
+                    .send_response_started(seq, &generation_id, &triggered_by);
             }
 
             PipelineAction::SendSentence {
@@ -130,15 +135,21 @@ impl<'a> ActionExecutor<'a> {
             }
 
             PipelineAction::SendResponseComplete {
+                seq,
                 generation_id,
                 was_interrupted,
             } => {
                 self.output
-                    .send_response_complete(&generation_id, was_interrupted);
+                    .send_response_complete(seq, &generation_id, was_interrupted);
             }
 
-            PipelineAction::SendUserInput { text } => {
-                self.output.send_user_input(&text);
+            PipelineAction::SendUserInput {
+                seq,
+                input_id,
+                text,
+                channel,
+            } => {
+                self.output.send_user_input(seq, &input_id, &text, channel);
             }
 
             // ── Tool / Reasoner dispatch ──

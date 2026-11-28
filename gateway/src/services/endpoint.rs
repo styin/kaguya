@@ -1,28 +1,30 @@
 //! Phase 1 Endpoint Service — WebSocket server for dev console
 //! ---
-//! Handles a single connected browser client at a time.
+//! Handles a single connected browser client at a time with cursor-based replay.
 //! Phase 2 targets OpenPod protocol integration.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::{
     extract::{
         ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
-        State,
+        Query, State,
     },
     response::IntoResponse,
     routing::get,
     Json, Router,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::clients::audio_sink::ListenerAudioSink;
 use crate::core::types::*;
 use crate::lifecycle::{LifecycleSnapshot, LifecycleSupervisor};
+use crate::storage::events::EventStore;
 use kaguya_protocol::session_scope::SessionScope;
 
 const CLOSE_SUPERSEDED: u16 = 4001;
@@ -33,6 +35,7 @@ pub struct EndpointState {
     pub metadata_tx: tokio::sync::broadcast::Sender<MetadataEvent>,
     pub active_client: std::sync::Mutex<Option<CancellationToken>>,
     pub listener_audio: ListenerAudioSink,
+    pub event_store: Arc<EventStore>,
     pub runtime_status: RuntimeStatusState,
 }
 
@@ -47,6 +50,11 @@ pub struct RuntimeStatusResponse {
     pub lifecycle: LifecycleSnapshot,
     pub instance_id: String,
     pub session_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WsQuery {
+    since_seq: Option<u64>,
 }
 
 pub fn router(state: Arc<EndpointState>) -> Router {
@@ -79,14 +87,37 @@ fn session_init(scope: SessionScope) -> serde_json::Value {
     })
 }
 
-async fn ws_upgrade(
-    ws: WebSocketUpgrade,
-    State(state): State<Arc<EndpointState>>,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws(socket, state))
+fn should_skip_replayed_live_event(
+    meta: &MetadataEvent,
+    up_to_seq: u64,
+    terminal_generation_ids: &HashSet<String>,
+) -> bool {
+    if meta.replay_meta.is_duplicate_echo {
+        return false;
+    }
+    match meta.event_type.as_str() {
+        "user_input" | "response_started" => {
+            meta.replay_meta.seq.is_some_and(|seq| seq <= up_to_seq)
+        }
+        "sentence" | "emotion" | "response_complete" => meta
+            .replay_meta
+            .generation_id
+            .as_deref()
+            .is_some_and(|gen_id| terminal_generation_ids.contains(gen_id)),
+        _ => false,
+    }
 }
 
-async fn handle_ws(mut socket: WebSocket, state: Arc<EndpointState>) {
+async fn ws_upgrade(
+    ws: WebSocketUpgrade,
+    Query(query): Query<WsQuery>,
+    State(state): State<Arc<EndpointState>>,
+) -> impl IntoResponse {
+    let since_seq = query.since_seq.unwrap_or(0);
+    ws.on_upgrade(move |socket| handle_ws(socket, state, since_seq))
+}
+
+async fn handle_ws(mut socket: WebSocket, state: Arc<EndpointState>, since_seq: u64) {
     // G1: single-client — cancel previous connection before proceeding
     let token = CancellationToken::new();
     {
@@ -97,13 +128,42 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<EndpointState>) {
         *active = Some(token.clone());
     }
 
-    info!("dev console connected");
+    info!(since_seq, "dev console connected");
 
-    // Subscribe before the bootstrap write so events produced during it are retained.
+    // Subscribe before the replay query so events produced while querying are retained.
     let mut metadata_rx = state.metadata_tx.subscribe();
     let bootstrap = session_init(state.runtime_status.scope);
     if socket
         .send(Message::Text(bootstrap.to_string()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let replay = match state.event_store.transcript_replay(since_seq).await {
+        Ok(replay) => replay,
+        Err(error) => {
+            error!(%error, "failed to load WebSocket transcript replay");
+            let _ = socket
+                .send(Message::Close(Some(CloseFrame {
+                    code: 1011,
+                    reason: Cow::from("storage unavailable"),
+                })))
+                .await;
+            return;
+        }
+    };
+
+    let replay_frame = serde_json::json!({
+        "event_type": "transcript_replay",
+        "data": {
+            "up_to_seq": replay.up_to_seq,
+            "entries": replay.entries,
+        }
+    });
+    if socket
+        .send(Message::Text(replay_frame.to_string()))
         .await
         .is_err()
     {
@@ -153,6 +213,9 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<EndpointState>) {
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 };
+                if should_skip_replayed_live_event(&meta, replay.up_to_seq, &replay.terminal_generation_ids) {
+                    continue;
+                }
                 let json = serde_json::to_string(&meta).unwrap_or_default();
                 if socket.send(Message::Text(json)).await.is_err() {
                     warn!("dev console send failed");

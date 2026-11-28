@@ -8,6 +8,7 @@ use std::time::Duration;
 use kaguya_gateway::clients::audio_sink::ListenerAudioSink;
 use kaguya_gateway::lifecycle::{LifecycleSupervisor, Readiness};
 use kaguya_gateway::services::endpoint::{self, EndpointState, RuntimeStatusState};
+use kaguya_gateway::storage::{events::EventStore, KaguyaDb};
 use kaguya_protocol::session_scope::SessionScope;
 use kaguya_supervisor::app::SupervisorApp;
 use kaguya_supervisor::config::{ResolvedRuntimeConfig, RuntimeConfig};
@@ -32,12 +33,15 @@ async fn supervisor_exposes_gateway_snapshot_and_capability_children() {
     let (control_tx, _control_rx) = mpsc::channel(1);
     let (p1_tx, _p1_rx) = mpsc::channel(1);
     let (metadata_tx, _) = broadcast::channel(1);
+    let db = KaguyaDb::open_in_memory().unwrap();
+    let event_store = Arc::new(EventStore::new(db, scope.session_id().to_string(), 10));
     let state = Arc::new(EndpointState {
         control_tx,
         p1_tx,
         metadata_tx,
         active_client: std::sync::Mutex::new(None),
         listener_audio: ListenerAudioSink::new(),
+        event_store,
         runtime_status: RuntimeStatusState { lifecycle, scope },
     });
     let gateway_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

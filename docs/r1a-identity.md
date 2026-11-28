@@ -152,12 +152,18 @@ source manifest, data, and deployment selection remain intact. Select the
 new printed reference explicitly and restart bound services to activate it.
 A restore that retains the manifest retains both IDs.
 
-Identity publication is fail-closed, not a complete interruption-recovery
-protocol. Failed operations may leave incomplete new directories/manifests;
-there is no directory guessing, automatic fallback, or replacement-ID recovery.
-Safe identity update publication and deterministic interrupted-init/fork
-recovery are required before R1c acceptance. Full backup/export and consistent
-whole-instance snapshots remain R8 follow-ups.
+`init-instance` and `fork-instance` stage all identity/persona files (`instance.toml`,
+`SOUL.md`, `IDENTITY.md`, and for `fork-instance` a `VACUUM INTO` snapshot of
+`kaguya.db`) inside a sibling same-volume `.staging-<instance_id>-<nonce>`
+directory guarded by an exclusive `.init.lock`, call `sync_all()` on every written
+file before close, verify manifest and SQLite readback inside staging, sync the
+directory on Unix, remove `.init.lock`, and atomically publish via `fs::rename`
+(plus parent `instances/` directory `fsync` on Unix). Both mutating commands
+clean up unlocked leftover `.staging-*` directories on entry; read-only
+diagnostics (`show-config`, `validate-config`, `init-instance --dry-run`) never
+modify or delete staging directories, auto-repair `<uuid>` directories, or mint
+replacement IDs. Full backup/export and consistent whole-instance snapshots
+remain R8 follow-ups.
 
 ## Active locks, scope, and process boundaries
 

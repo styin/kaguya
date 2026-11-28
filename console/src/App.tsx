@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef } from "react";
 import { createWsClient } from "./ws";
 import { startCapture, type CaptureHandle } from "./audio/capture";
 import type { EgressMessage, IngressMessage } from "./types";
-import { actions, useStore } from "./store";
+import { actions, getState, selectReconnectSinceSeq, useStore } from "./store";
 import { TranscriptPanel } from "./regions/TranscriptPanel/TranscriptPanel";
 import { Inspector } from "./regions/Inspector/Inspector";
 import { LeftRail } from "./regions/LeftRail/LeftRail";
@@ -38,6 +38,10 @@ export default function App() {
     const client = createWsClient({
       onStatus: actions.setWsStatus,
       onMessage: handleMessage,
+      getSinceSeq: () => {
+        const current = getState();
+        return selectReconnectSinceSeq(current.events, current.lastSeq);
+      },
     });
     wsRef.current = client;
     return () => client.close();

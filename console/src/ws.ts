@@ -4,10 +4,12 @@ import type { IngressMessage, EgressMessage } from "./types";
 export type WsStatus = "connecting" | "connected" | "disconnected";
 
 const CLOSE_SUPERSEDED = 4001;
+const CLOSE_LAGGED = 1013;
 
 export type WsCallbacks = {
   onStatus: (status: WsStatus) => void;
   onMessage: (msg: EgressMessage) => void;
+  getSinceSeq: () => number;
 };
 
 export function createWsClient(callbacks: WsCallbacks) {
@@ -33,7 +35,12 @@ export function createWsClient(callbacks: WsCallbacks) {
       ws = null;
     }
     callbacks.onStatus("connecting");
-    ws = new WebSocket(config.gatewayWsUrl);
+    const url = new URL(config.gatewayWsUrl);
+    const sinceSeq = callbacks.getSinceSeq();
+    if (sinceSeq > 0) {
+      url.searchParams.set("since_seq", String(sinceSeq));
+    }
+    ws = new WebSocket(url.toString());
     ws.binaryType = "arraybuffer";
 
     ws.onopen = () => {
@@ -58,6 +65,9 @@ export function createWsClient(callbacks: WsCallbacks) {
         closed = true;
         cancelPending();
         return;
+      }
+      if (ev.code === CLOSE_LAGGED) {
+        attempt = 0;
       }
       scheduleReconnect();
     };

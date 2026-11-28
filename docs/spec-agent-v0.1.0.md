@@ -249,15 +249,15 @@ not own durable conversation state or load instance data itself.
   - User asks something requiring tool discovery → [TOOL:search_tools("query")]
   - User asks a complex multi-step task → [DELEGATE:description]]
 [System: Current context — time, active tasks, recent history summary]
-[Memory: synthesized memory_md — user profile + project context + recent semantic memories, sourced from the Gateway's RAG store]
-[Retrieval: top-k entries returned from this input's hybrid query (BM25 + optional vector), each tagged with its source]
-[Conversation: Recent messages]
+[Memory: cached PersonaConfig.memory_md — user profile + project context + recent semantic memories, delivered via UpdatePersona]
+[Retrieval: top-k entries returned from this input's hybrid query (BM25 + optional vector), each tagged with its retriever]
+[Conversation: Recent messages projected from event_records]
 [User: {final_transcript}]
 ```
 
-Gateway assembles `PromptContext`: recent `ChatMessage` history,
-`memory_contents`, tool definitions, typed `ActiveTask { task_id, description }`
-records, and retrieval results. `GenerationStart` adds one of:
+Gateway assembles `PromptContext`: recent `ChatMessage` history (role, content, name; no per-message wire timestamps),
+tool definitions, typed `ActiveTask { task_id, description }`
+records, and retrieval results (`{ retriever, content }`). `GenerationStart` adds one of:
 
 - `UserInput { text }`;
 - `ToolResult { request_id, content }`;
@@ -271,10 +271,11 @@ A result reference and its content stay together. Tool results consistently use
 introduce new task/run identities. Prompt formatting remains Talker's concern;
 typed progress and silence retain the existing rendered prompt cues.
 
-Persona remains cached configuration delivered through `UpdatePersonaRequest`.
-It is not folded into `PromptContext` or retransmitted as a `PersonaConfig` on
-every generation. Existing memory/history inputs remain in the prompt snapshot;
-Talker never reads persona files directly.
+Persona and long-term `memory_md` stay cached configuration delivered through
+`UpdatePersonaRequest` rather than repeated inside `PromptContext`. Talker
+stops minting `request_id` or `task_id` on extracted `ToolRequest` and
+`DelegateRequest` messages: Gateway mints every record ID when persisting and
+owns all tool/task correlation. Talker never reads persona files directly.
 
 ### 3.4 The Soul Container (Post-Processing Middleware)
 

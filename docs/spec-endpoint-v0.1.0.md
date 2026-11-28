@@ -2,7 +2,7 @@
 
 **Component:** Gateway development endpoint and React/Vite Console
 **Version:** 0.1.0
-**Updated:** 2026-10-28
+**Updated:** 2026-11-28
 
 This document describes the implemented endpoint and Console contract. The
 [implementation plan](implementation-plan-v0.1.0.md) owns build order and acceptance
@@ -69,10 +69,13 @@ Gateway accepts one active browser client. A new `/ws` connection replaces the
 previous connection, which closes with code `4001`. The displaced browser stops
 automatic reconnection so two tabs do not continually take over from each other.
 
-For other disconnects, `console/src/ws.ts` retries using the configured delay
-sequence and jitter, then leaves an explicit Reconnect control available. A
-connection begins with `session_init`. It does not replay transcript history or
-select a different session.
+For other disconnects and server `1013` lag closes, `console/src/ws.ts` retries
+using the configured delay sequence and jitter, then leaves an explicit
+Reconnect control available. A connection passes `/ws?since_seq=<u64>` (`since_seq=0`
+or omitted for a full session snapshot; reconnects send Console's tracked
+cursor, backing up to `G - 1` when a generation `G` is still in flight). Each
+connection opens with `session_init` followed by `transcript_replay`, and then
+streams live events while deduplicating anything already covered by the snapshot.
 
 ## 4. WebSocket Protocol
 
@@ -81,7 +84,7 @@ select a different session.
 | Frame | Shape | Routing |
 | --- | --- | --- |
 | Binary | Signed PCM16, 16 kHz mono | Forwarded unchanged to Listener's raw audio connection |
-| JSON text | `{"type":"text","content":"..."}` | P1 `TextCommand` |
+| JSON text | `{"type":"text","content":"...","client_msg_id":"..."}` | P1 `TextCommand` (`client_msg_id` optional dedup key) |
 | JSON text | `{"type":"control","command":"stop"}` | Separate P0 control channel |
 | JSON text | `{"type":"control","command":"shutdown"}` | Separate P0 control channel |
 
@@ -97,15 +100,22 @@ JSON metadata has an `event_type` discriminator and a nested `data` object.
 | Event | `data` |
 | --- | --- |
 | `session_init` | `{ "instance_id": "...", "session_id": "..." }` |
-| `response_started` | `{ "generation_id": "..." }` |
+| `transcript_replay` | `{ "up_to_seq": 12, "entries": [ ... ] }` |
+| `response_started` | `{ "seq": 13, "generation_id": "...", "triggered_by": [{ "id": "...", "kind": "..." }] }` |
 | `sentence` | `{ "generation_id": "...", "text": "..." }` |
 | `emotion` | `{ "generation_id": "...", "emotion": "joy" }` |
-| `response_complete` | `{ "generation_id": "...", "interrupted": false }` |
-| `user_input` | `{ "text": "..." }` |
+| `response_complete` | `{ "seq": 13, "generation_id": "...", "interrupted": false }` |
+| `user_input` | `{ "seq": 12, "input_id": "...", "text": "...", "channel": "voice" \| "typed" }` |
 
-`user_input` echoes voice transcripts. Typed prompts are recorded locally and are
-not echoed by Gateway. `session_init` identifies the configured deployment; its
-`session_id` is the manifest's selected `default_session_id`.
+`user_input` echoes both voice transcripts and typed commands strictly from
+persisted `event_records` (even when Talker is unavailable); duplicate
+`client_msg_id` deliveries echo the existing `user_input` without dispatching a
+second generation, and `PromptBar` disables sending while disconnected. `session_init`
+identifies the configured deployment; its `session_id` is the manifest's
+selected `default_session_id`. `transcript_replay` projects persisted
+`user_input` and `generation` rows after `since_seq`, skipping soft-deleted
+rows; live events already included in `up_to_seq` (or belonging to terminal
+generations in the snapshot) are skipped, except duplicate `client_msg_id` echoes.
 
 Each Talker generation starts with a protobuf `GenerationStart` containing a
 `SessionRef`. Gateway validates every `TalkerOutput.generation_id` against that
@@ -132,9 +142,9 @@ They display connection state, generation transcripts, microphone activity,
 process controls, and captured stdout/stderr. Tool and Reasoner views are deferred. Log-level filtering parses text and is best effort; log
 entries do not currently have an authoritative structured level field.
 
-Buffers, retry delays and jitter live in `console/src/config.ts`. UI state and
-logs are ephemeral. Logs can be paused, cleared and saved by the browser. There
-is no transcript recovery or server-side log persistence contract.
+Buffers, retry delays and jitter live in `console/src/config.ts`. UI layout state
+and logs are ephemeral; conversation transcripts recover from Gateway `kaguya.db`
+via `/ws?since_seq=<u64>`. Logs can be paused, cleared and saved by the browser.
 
 ## 6. Platform Boundaries
 
@@ -161,8 +171,7 @@ The implementation plan tracks the remaining work:
 
 - **R1d:** Unified runtime readers, endpoint/proxy derivation and structured launch
   descriptors.
-- **R1c/R7:** Durable transcript recovery and replay, with authoritative session
-  history supplied by Gateway.
+- **R7:** Full task/tool/Reasoner transcript rows, policy views, and richer UI recovery controls.
 - **R2/R7:** Correlated approval controls and policy state.
 - **R3–R7:** Task, workspace, execution and Reasoner events/views.
 - **R7:** Talker TTS transport to the browser and measured audio behavior.

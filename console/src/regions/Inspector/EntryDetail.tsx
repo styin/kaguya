@@ -3,8 +3,8 @@ import { generationDurationMs } from "../../store";
 
 /**
  * Entry detail view: full sentence list with per-sentence relative
- * timestamps, plus generation identity and duration. Tool / Reasoner sections are intentionally absent — those
- * events aren't on the wire yet (see console/README.md → Future work).
+ * timestamps, plus generation identity, outcome, triggers, and duration.
+ * Tool / Reasoner sections are intentionally absent until R7.
  */
 export function EntryDetail({ entry }: { entry: TranscriptEntry }) {
   if (entry.kind === "user") {
@@ -12,7 +12,7 @@ export function EntryDetail({ entry }: { entry: TranscriptEntry }) {
       <div className="inspector">
         <div className="inspector-card">
           <div className="entry-detail-header">
-            <span className="entry-detail-id">user · {entry.source}</span>
+            <span className="entry-detail-id">user · {entry.channel} · {entry.input_id}</span>
             <span className="entry-detail-meta">{formatAbs(entry.ts)}</span>
           </div>
           <div className="live-body">{entry.text}</div>
@@ -29,9 +29,23 @@ export function EntryDetail({ entry }: { entry: TranscriptEntry }) {
         <div className="entry-detail-header">
           <span className="entry-detail-id">{entry.generation_id}</span>
           <span className="entry-detail-meta">
+            {entry.outcome ?? "in flight"} ·{" "}
             {duration === null ? "in flight" : `${(duration / 1000).toFixed(2)}s`}
           </span>
         </div>
+        {entry.triggered_by.length > 0 && (
+          <>
+            <div className="inspector-section-label">Triggered By</div>
+            <div className="sentence-list">
+              {entry.triggered_by.map((t) => (
+                <div className="sentence-row" key={t.id}>
+                  <span className="sentence-ts">{t.kind}</span>
+                  <span className="mono">{t.id}</span>
+                </div>
+              ))}
+            </div>
+          </>
+        )}
         <div className="inspector-section-label">Sentences</div>
         <div className="sentence-list">
           {entry.sentences.length === 0 ? (

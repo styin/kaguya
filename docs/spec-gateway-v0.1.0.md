@@ -192,50 +192,61 @@ capability; the details here describe the built-in implementation, not a
 requirement that all providers use SQLite.
 
 The active RAG database is `kaguya.db` inside the selected instance directory.
-Initialization copies persona templates and starts with an empty memory store;
-forking snapshots the selected instance into a new independent instance. [RagStore](../gateway/src/rag/store.rs) creates:
+Initialization copies persona templates and starts with an empty SQLite
+store; forking snapshots the selected instance into a new independent instance.
+[KaguyaDb](../gateway/src/storage/mod.rs) owns the shared schema initializer
+(`PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, `PRAGMA foreign_keys = ON`,
+`PRAGMA busy_timeout = 5000`, `PRAGMA user_version = 1`, failing closed on
+unsupported newer versions and removing unused `user_profile` / `projects`
+tables):
 
-- `memories`: typed conversation/fact/preference/project content, originating user-generation reference and creation timestamp;
+- `memories`: typed conversation/fact/preference/project content and timestamps;
 - `memories_fts`: FTS5 index maintained by triggers, using `porter unicode61` (REF-009);
-- `embeddings`: optional vector data keyed by memory;
-- `user_profile` and `projects`: schema tables that the current ingestion/export path does not use.
+- `embeddings`: optional vector data keyed by memory with `ON DELETE CASCADE`;
+- `memory_sources`: M:N links between derived `memories(id)` (`ON DELETE CASCADE`) and authoritative `event_records(id)`.
 
 For a nonempty user query, [retrieval](../gateway/src/rag/retriever.rs) combines
 BM25 and optional vector cosine-similarity rankings using reciprocal rank fusion
 (REF-007), limits the result count by configured `top_k` (REF-008), and applies
 an optional per-result content cap. The current ranker uses the REF-007 constant;
 do not infer that every algorithm parameter already has configuration plumbing.
-`RetrievalResult` carries id, content, source and score.
+Gateway retains full hit identity and score in `RetrievedMemory { id, content, retriever, score }`
+for telemetry and generation provenance, and trims wire `proto::RetrievalResult` to `{ retriever, content }`.
 
-Memory extraction uses English/Chinese keyword rules and stores typed rows.
+Memory extraction uses English/Chinese keyword rules and stores typed rows
+linked via `memory_sources` to both the triggering `user_input` record and the
+completed `generation` record (trigger-based attribution via `generation_triggers`).
 The optional embedder waits for notification, then processes unembedded rows
 against the configured `/v1/embeddings` endpoint. It is not an independent
 periodic polling service or a guaranteed startup backfill.
 
 `export_memory_md()` reads typed rows from `memories` to produce preferences,
-projects and recent conversation/fact sections. It does not read the separate
-`user_profile`/`projects` tables. Storage-time and output-time content caps
+projects and recent conversation/fact sections. Storage-time and output-time content caps
 are separate (REF-010); retrieval/export caps are optional. There is no universal
 200-character bound.
 
 ### 4.2 History and Durable Session State
 
-**Current:** [History](../gateway/src/core/history.rs) stores recent
-`ChatMessage` values in memory and discards older entries. The
-`max_recent_messages` setting counts individual messages, not
-complete user/assistant exchanges. There is no summary, durable transcript or
-restart reload. R1a loads the persisted `default_session_id` from the required
-instance manifest. The field remains unchanged; the runtime pair is represented
-by validated `SessionRef` and the protocol no longer has a `conversation_id`
-alias. Startup does not mint replacement IDs.
+**Current (R1c):** [EventStore](../gateway/src/storage/events.rs) persists
+continuous session history in `kaguya.db` (`event_records`, `generation_triggers`,
+`memory_sources`), replacing the volatile in-memory store. Gateway mints all
+record IDs via one UUIDv7 module (`inp_`, `gen_`, `req_`, `res_`, `tsk_`,
+`rev_`, `sil_`, `cmp_`), persists `user_input` immediately regardless of Talker
+readiness with optional `client_msg_id` deduplication, marks leftover
+`outcome IS NULL` records `'abandoned'` on startup, and derives `DispatchKind`
+from `generation_triggers` instead of duplicating it in `payload_json`.
 
-**Target (R1c):** Authoritative history supports a continuous conversation
-across connection/process restarts. Prompt-window
-selection must be separate from transcript retention. Session identity does not
-require a multi-chat UI. Storage format, retention and compaction remain open.
-R1a fixes identity and startup scope without adding durable history. Concurrent
-sessions, session catalogs, and shared-worker routing remain deferred; the
-current Gateway serves one selected instance/session.
+All `event_records` rows are retained indefinitely; `max_recent_messages` and
+optional `compaction_summary` (`{ through_seq }`) bound `recent_for_prompt`
+projection without deleting rows. Soft deletion (`deleted_at_ms`) hides rows
+from prompt projection and WebSocket replay while preserving FK integrity, and
+deletes derived `memories` (cascading to `embeddings` and FTS) only when all
+linked `memory_sources` records are soft-deleted. Startup DB/schema errors fail
+closed, derived RAG errors stay non-fatal, and runtime authoritative write
+errors reject the affected event cleanly in a degraded state rather than
+shutting down through P0. Concurrent sessions, automatic LLM summarization,
+and resumable context branches remain deferred; Gateway serves one selected
+instance/session.
 
 RAG memories remain derived knowledge, not a substitute for authoritative
 conversation history.
@@ -244,16 +255,15 @@ conversation history.
 
 ```text
 Startup:
-  load persona files and open the configured RAG store
-  export memory markdown
+  open kaguya.db (fail closed on DB/schema mismatch), abandon leftover in-flight records
+  load persona files and export memory markdown
   Talker connection/recovery loop delivers scoped UpdatePersonaRequest
   mark Talker ready only after persona/scope acceptance
 
-P1 user input when Talker is ready:
-  retrieve relevant memories
-  fetch recent history, tool definitions and active-task descriptions
-  assemble PromptContext plus a typed UserInput trigger in GenerationStart
-  append user history and dispatch Converse
+P1 user input:
+  persist user_input immediately (deduplicating on client_msg_id); echo via WS even if Talker not ready
+  when Talker ready: retrieve memories, project recent prompt window, begin generation + trigger row
+  dispatch Converse and stamp rag.retrieve.completed with input_id + generation_id
 
 Persona file change:
   reload changed SOUL.md or IDENTITY.md
@@ -731,7 +741,7 @@ an existing feature.
 
 ## 18. Open Questions (Gateway-Relevant)
 
-- **Durable history:** Storage format, retention, compaction, replay/deduplication, and interrupted identity-write recovery before R1c acceptance. R1a's instance/session mapping and deployment selection are implemented.
+- **Durable history follow-ups:** Automatic LLM summarization and resumable context branches beyond R1c's `compaction_summary` projection.
 - **Broader configuration:** R1d endpoint/proxy reconciliation, complete readers, environment/credential precedence, application-data paths, diagnostics, and explicit structured launch descriptors.
 - **Policy and task lifecycle:** Precedence, grant scope/revocation, approval timeout/disconnect behavior, task transitions and restart/cancellation semantics.
 - **Workspace and execution:** Existing workspace versus checkout/snapshot, concurrent edits, runtime path mapping, supported isolation guarantees, publication and cleanup.

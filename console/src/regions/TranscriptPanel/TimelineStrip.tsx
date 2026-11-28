@@ -46,16 +46,16 @@ export function TimelineStrip({
               {L.id === "user" &&
                 entries
                   .filter((e) => e.kind === "user")
-                  .map((e, i) =>
+                  .map((e) =>
                     e.kind === "user" ? (
                       <Block
-                        key={`u${i}`}
+                        key={e.input_id}
                         kind="user"
                         startMs={e.ts}
                         endMs={e.ts + 600}
                         now={now}
-                        selected={selectedKey === `user:${e.ts}`}
-                        onClick={() => onSelect(`user:${e.ts}`)}
+                        selected={selectedKey === `user:${e.input_id}`}
+                        onClick={() => onSelect(`user:${e.input_id}`)}
                       />
                     ) : null,
                   )}

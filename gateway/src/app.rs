@@ -228,6 +228,7 @@ pub async fn run(
             metadata_tx: metadata_out_tx,
             active_client: std::sync::Mutex::new(None),
             listener_audio: listener_audio.clone(),
+            event_store: Arc::clone(&event_store),
             runtime_status: endpoint::RuntimeStatusState {
                 lifecycle: lifecycle.clone(),
                 scope,

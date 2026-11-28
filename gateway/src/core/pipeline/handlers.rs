@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::capabilities::RetrievedMemory;
 use crate::core::context;
 use crate::core::types::{ActiveTask, DispatchKind};
-use crate::storage::events::{TriggerRecord, TriggerRef};
+use crate::storage::events::{TriggerRecord, TriggerRef, UserInputChannel};
 use kaguya_protocol::proto;
 
 use super::types::{PipelineAction, SessionState};
@@ -29,7 +29,9 @@ pub fn handle_response_started(
     }
     state.current_response.clear();
     vec![PipelineAction::SendResponseStarted {
+        seq: state.active_generation_seq.unwrap_or(0),
         generation_id: generation_id.to_string(),
+        triggered_by: state.active_generation_triggers.clone(),
     }]
 }
 
@@ -130,6 +132,7 @@ pub fn handle_barge_in_ack(
 pub fn handle_response_complete(
     state: &mut SessionState,
     generation_id: &str,
+    seq: u64,
     was_interrupted: bool,
     triggers: &[TriggerRecord],
 ) -> Vec<PipelineAction> {
@@ -169,6 +172,7 @@ pub fn handle_response_complete(
     state.cancel_active_gen();
 
     actions.push(PipelineAction::SendResponseComplete {
+        seq,
         generation_id: generation_id.to_string(),
         was_interrupted,
     });
@@ -176,28 +180,30 @@ pub fn handle_response_complete(
     actions
 }
 
-/// P1: Process a user intent (voice transcript or text command).
-/// Echoes voice input and cancels silence regardless of Talker readiness.
-/// Builds context and dispatches only when Talker is ready and a generation ID was persisted.
+/// P1: Process a persisted user intent (voice transcript or text command).
+/// Echoes both voice and typed inputs and cancels silence regardless of Talker
+/// readiness. Builds context and dispatches only when Talker is ready and a
+/// generation record was persisted.
 pub fn handle_user_intent(
     state: &mut SessionState,
-    generation_id: Option<&str>,
+    input_seq: u64,
+    channel: UserInputChannel,
+    gen: Option<(u64, &str)>,
     trigger: TriggerRef,
     text: &str,
-    is_voice: bool,
     talker_ready: bool,
     retrieval: &[RetrievedMemory],
     history: Vec<proto::ChatMessage>,
     tools: Vec<proto::ToolDefinition>,
     active_tasks: &[ActiveTask],
 ) -> Vec<PipelineAction> {
-    let mut actions = Vec::new();
-
-    if is_voice {
-        actions.push(PipelineAction::SendUserInput {
-            text: text.to_string(),
-        });
-    }
+    let trigger_id = trigger.id.clone();
+    let mut actions = vec![PipelineAction::SendUserInput {
+        seq: input_seq,
+        input_id: trigger_id.clone(),
+        text: text.to_string(),
+        channel,
+    }];
 
     // Cancel silence regardless of Talker readiness — the user spoke,
     // so a stale silence timer must not fire a proactive response.
@@ -206,16 +212,16 @@ pub fn handle_user_intent(
     if !talker_ready {
         return actions;
     }
-    let Some(generation_id) = generation_id else {
+    let Some((gen_seq, generation_id)) = gen else {
         return actions;
     };
 
     let ctx =
         context::assemble_from_data(generation_id, text, history, retrieval, tools, active_tasks);
-    let trigger_id = trigger.id.clone();
 
     state.begin_generation(
         generation_id.to_string(),
+        gen_seq,
         vec![trigger],
         memory_ids(retrieval),
     );
@@ -240,7 +246,7 @@ pub fn handle_vad_speech_start(state: &mut SessionState) -> Vec<PipelineAction> 
 /// P3: Dispatch a continuation generation for a persisted tool result.
 pub fn handle_tool_result(
     state: &mut SessionState,
-    generation_id: Option<&str>,
+    gen: Option<(u64, &str)>,
     trigger: TriggerRef,
     request_id: &str,
     content: &str,
@@ -253,7 +259,7 @@ pub fn handle_tool_result(
         state.cancel_active_gen();
         return vec![];
     }
-    let Some(generation_id) = generation_id else {
+    let Some((gen_seq, generation_id)) = gen else {
         state.cancel_active_gen();
         return vec![];
     };
@@ -267,7 +273,7 @@ pub fn handle_tool_result(
         active_tasks,
     );
     let trigger_id = trigger.id.clone();
-    state.begin_generation(generation_id.to_string(), vec![trigger], vec![]);
+    state.begin_generation(generation_id.to_string(), gen_seq, vec![trigger], vec![]);
     vec![PipelineAction::DispatchTalker {
         context: ctx,
         kind: DispatchKind::ToolResult,
@@ -279,7 +285,7 @@ pub fn handle_tool_result(
 /// filter rejects it or a generation is already active.
 pub fn handle_reasoner_step(
     state: &mut SessionState,
-    generation_id: Option<&str>,
+    gen: Option<(u64, &str)>,
     trigger: TriggerRef,
     task_id: &str,
     description: &str,
@@ -290,13 +296,13 @@ pub fn handle_reasoner_step(
     if !should_narrate || state.is_generating() || !talker_ready {
         return vec![];
     }
-    let Some(generation_id) = generation_id else {
+    let Some((gen_seq, generation_id)) = gen else {
         return vec![];
     };
 
     let ctx = context::for_narration_from_data(generation_id, task_id, description, history);
     let trigger_id = trigger.id.clone();
-    state.begin_generation(generation_id.to_string(), vec![trigger], vec![]);
+    state.begin_generation(generation_id.to_string(), gen_seq, vec![trigger], vec![]);
     vec![PipelineAction::DispatchTalker {
         context: ctx,
         kind: DispatchKind::ReasonerNarration,
@@ -307,7 +313,7 @@ pub fn handle_reasoner_step(
 /// P3: Dispatch a continuation generation for a completed reasoner task.
 pub fn handle_reasoner_completed(
     state: &mut SessionState,
-    generation_id: Option<&str>,
+    gen: Option<(u64, &str)>,
     trigger: TriggerRef,
     task_id: &str,
     summary: &str,
@@ -320,7 +326,7 @@ pub fn handle_reasoner_completed(
         state.cancel_active_gen();
         return vec![];
     }
-    let Some(generation_id) = generation_id else {
+    let Some((gen_seq, generation_id)) = gen else {
         state.cancel_active_gen();
         return vec![];
     };
@@ -334,7 +340,7 @@ pub fn handle_reasoner_completed(
         active_tasks,
     );
     let trigger_id = trigger.id.clone();
-    state.begin_generation(generation_id.to_string(), vec![trigger], vec![]);
+    state.begin_generation(generation_id.to_string(), gen_seq, vec![trigger], vec![]);
     vec![PipelineAction::DispatchTalker {
         context: ctx,
         kind: DispatchKind::ReasonerResult,
@@ -345,7 +351,7 @@ pub fn handle_reasoner_completed(
 /// Dispatch Talker to explain a failed Reasoner task.
 pub fn handle_reasoner_failed(
     state: &mut SessionState,
-    generation_id: Option<&str>,
+    gen: Option<(u64, &str)>,
     trigger: TriggerRef,
     failure: proto::ReasonerFailure,
     talker_ready: bool,
@@ -357,13 +363,13 @@ pub fn handle_reasoner_failed(
         state.cancel_active_gen();
         return vec![];
     }
-    let Some(generation_id) = generation_id else {
+    let Some((gen_seq, generation_id)) = gen else {
         state.cancel_active_gen();
         return vec![];
     };
 
     let trigger_id = trigger.id.clone();
-    state.begin_generation(generation_id.to_string(), vec![trigger], vec![]);
+    state.begin_generation(generation_id.to_string(), gen_seq, vec![trigger], vec![]);
     vec![PipelineAction::DispatchTalker {
         context: context::with_reasoner_failure_from_data(
             generation_id,
@@ -381,7 +387,7 @@ pub fn handle_reasoner_failed(
 /// suppressed when a generation is already active.
 pub fn handle_silence(
     state: &mut SessionState,
-    generation_id: Option<&str>,
+    gen: Option<(u64, &str)>,
     trigger: TriggerRef,
     duration: Duration,
     silence_enabled: bool,
@@ -392,13 +398,13 @@ pub fn handle_silence(
     if !silence_enabled || state.is_generating() || !talker_ready {
         return vec![];
     }
-    let Some(generation_id) = generation_id else {
+    let Some((gen_seq, generation_id)) = gen else {
         return vec![];
     };
 
     let ctx = context::for_silence_from_data(generation_id, duration, history, tools);
     let trigger_id = trigger.id.clone();
-    state.begin_generation(generation_id.to_string(), vec![trigger], vec![]);
+    state.begin_generation(generation_id.to_string(), gen_seq, vec![trigger], vec![]);
     vec![PipelineAction::DispatchTalker {
         context: ctx,
         kind: DispatchKind::Silence,
@@ -439,7 +445,7 @@ mod tests {
         };
         let actions = handle_reasoner_failed(
             &mut state,
-            Some("gen_fail"),
+            Some((12, "gen_fail")),
             trigger_ref("rev_1", "reasoner_failure"),
             failure.clone(),
             true,
@@ -459,9 +465,11 @@ mod tests {
     }
 
     #[test]
-    fn response_started_clears_response_buffer() {
+    fn response_started_clears_response_buffer_and_emits_seq_and_triggers() {
         let mut state = fresh_state();
         state.active_generation_id = Some("gen_1".into());
+        state.active_generation_seq = Some(42);
+        state.active_generation_triggers = vec![trigger_ref("inp_1", "user_input")];
         state.current_response = "stale text".into();
 
         let actions = handle_response_started(&mut state, "gen_1");
@@ -470,7 +478,9 @@ mod tests {
         assert_eq!(
             actions,
             vec![PipelineAction::SendResponseStarted {
-                generation_id: "gen_1".into()
+                seq: 42,
+                generation_id: "gen_1".into(),
+                triggered_by: vec![trigger_ref("inp_1", "user_input")],
             }]
         );
     }
@@ -572,6 +582,7 @@ mod tests {
         let actions = handle_response_complete(
             &mut state,
             "gen_abc",
+            10,
             false,
             &[trigger_record(
                 "inp_1",
@@ -594,6 +605,68 @@ mod tests {
     }
 
     #[test]
+    fn response_complete_action_ordering_and_reset() {
+        let mut state = fresh_state();
+        let token = tokio_util::sync::CancellationToken::new();
+        let child = token.clone();
+        state.active_gen = Some(token);
+        state.active_generation_id = Some("gen_ord".into());
+        state.active_generation_seq = Some(15);
+        state.current_response = "response text ".into();
+
+        let actions = handle_response_complete(
+            &mut state,
+            "gen_ord",
+            15,
+            false,
+            &[trigger_record("inp_1", "user_input", Some("user msg"))],
+        );
+
+        assert!(matches!(
+            &actions[0],
+            PipelineAction::EvaluateAndStoreMemory { .. }
+        ));
+        assert_eq!(actions[1], PipelineAction::UpdatePersonaIfChanged);
+        assert_eq!(actions[2], PipelineAction::PrefillCache);
+        assert_eq!(actions[3], PipelineAction::StartSilenceTimers);
+        assert_eq!(
+            actions[4],
+            PipelineAction::SendResponseComplete {
+                seq: 15,
+                generation_id: "gen_ord".into(),
+                was_interrupted: false,
+            }
+        );
+        assert_eq!(actions.len(), 5);
+        assert!(state.active_gen.is_none());
+        assert!(state.active_generation_id.is_none());
+        assert!(state.active_generation_seq.is_none());
+        assert!(state.current_response.is_empty());
+        assert!(child.is_cancelled());
+    }
+
+    #[test]
+    fn response_complete_empty_response_does_not_persist_memory() {
+        let mut state = fresh_state();
+        state.active_generation_id = Some("gen_empty".into());
+        state.current_response = "   ".into();
+
+        let actions = handle_response_complete(
+            &mut state,
+            "gen_empty",
+            8,
+            false,
+            &[trigger_record("inp_1", "user_input", Some("hi"))],
+        );
+
+        assert!(!actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::EvaluateAndStoreMemory { .. })));
+        assert!(actions.contains(&PipelineAction::UpdatePersonaIfChanged));
+        assert!(actions.contains(&PipelineAction::PrefillCache));
+    }
+
+    #[test]
     fn response_complete_skips_memory_for_tool_result_trigger() {
         let mut state = fresh_state();
         state.active_generation_id = Some("gen_xyz".into());
@@ -602,6 +675,7 @@ mod tests {
         let actions = handle_response_complete(
             &mut state,
             "gen_xyz",
+            9,
             false,
             &[trigger_record("res_1", "tool_result", Some("tool payload"))],
         );
@@ -622,6 +696,7 @@ mod tests {
         let actions = handle_response_complete(
             &mut state,
             "gen_int",
+            11,
             true,
             &[trigger_record("inp_1", "user_input", Some("question"))],
         );
@@ -635,14 +710,14 @@ mod tests {
 
         assert!(actions.contains(&PipelineAction::StartSilenceTimers));
         assert!(actions.contains(&PipelineAction::SendResponseComplete {
+            seq: 11,
             generation_id: "gen_int".into(),
             was_interrupted: true,
         }));
     }
 
     #[test]
-    fn user_intent_dispatches_and_tracks_triggers_and_retrieved_memory_ids() {
-        let mut state = fresh_state();
+    fn user_intent_dispatches_and_echoes_both_channels() {
         let retrieval = vec![RetrievedMemory {
             id: "mem_1".into(),
             content: "fact".into(),
@@ -650,62 +725,146 @@ mod tests {
             score: 0.9,
         }];
 
-        let actions = handle_user_intent(
-            &mut state,
-            Some("gen_1"),
-            trigger_ref("inp_1", "user_input"),
-            "hello world",
-            true,
-            true,
-            &retrieval,
-            vec![],
-            vec![],
-            &[],
-        );
+        for channel in [UserInputChannel::Voice, UserInputChannel::Typed] {
+            let mut state = fresh_state();
+            let old_token = tokio_util::sync::CancellationToken::new();
+            let old_child = old_token.clone();
+            state.active_gen = Some(old_token);
 
-        assert!(actions.contains(&PipelineAction::SendUserInput {
-            text: "hello world".into(),
-        }));
-        assert!(actions.iter().any(|a| matches!(
-            a,
-            PipelineAction::DispatchTalker {
-                kind: DispatchKind::UserIntent,
-                trigger_ids,
-                ..
-            } if trigger_ids == &vec!["inp_1".to_string()]
-        )));
-        assert_eq!(state.active_generation_id.as_deref(), Some("gen_1"));
-        assert_eq!(state.active_generation_retrieved_memory_ids, vec!["mem_1"]);
+            let actions = handle_user_intent(
+                &mut state,
+                5,
+                channel,
+                Some((6, "gen_1")),
+                trigger_ref("inp_1", "user_input"),
+                "hello world",
+                true,
+                &retrieval,
+                vec![],
+                vec![],
+                &[],
+            );
+
+            assert!(actions.contains(&PipelineAction::SendUserInput {
+                seq: 5,
+                input_id: "inp_1".into(),
+                text: "hello world".into(),
+                channel,
+            }));
+            assert!(actions.iter().any(|a| matches!(
+                a,
+                PipelineAction::DispatchTalker {
+                    kind: DispatchKind::UserIntent,
+                    trigger_ids,
+                    ..
+                } if trigger_ids == &vec!["inp_1".to_string()]
+            )));
+            assert!(old_child.is_cancelled());
+            assert_eq!(state.active_generation_id.as_deref(), Some("gen_1"));
+            assert_eq!(state.active_generation_seq, Some(6));
+            assert_eq!(state.active_generation_retrieved_memory_ids, vec!["mem_1"]);
+        }
     }
 
     #[test]
-    fn voice_user_intent_echoes_and_cancels_silence_when_talker_not_ready() {
-        let mut state = fresh_state();
-        let token = tokio_util::sync::CancellationToken::new();
-        let child = token.clone();
-        state.active_silence = Some(token);
+    fn user_intent_echoes_and_cancels_silence_when_talker_not_ready() {
+        for channel in [UserInputChannel::Voice, UserInputChannel::Typed] {
+            let mut state = fresh_state();
+            let token = tokio_util::sync::CancellationToken::new();
+            let child = token.clone();
+            state.active_silence = Some(token);
 
-        let actions = handle_user_intent(
+            let actions = handle_user_intent(
+                &mut state,
+                7,
+                channel,
+                None,
+                trigger_ref("inp_1", "user_input"),
+                "hello",
+                false,
+                &[],
+                vec![],
+                vec![],
+                &[],
+            );
+
+            assert_eq!(
+                actions,
+                vec![PipelineAction::SendUserInput {
+                    seq: 7,
+                    input_id: "inp_1".into(),
+                    text: "hello".into(),
+                    channel,
+                }]
+            );
+            assert!(state.active_silence.is_none());
+            assert!(child.is_cancelled());
+        }
+    }
+
+    #[test]
+    fn vad_speech_start_rules_and_silence_cancellation() {
+        let mut state = fresh_state();
+        let sil = tokio_util::sync::CancellationToken::new();
+        let sil_child = sil.clone();
+        state.active_silence = Some(sil);
+        assert!(handle_vad_speech_start(&mut state).is_empty());
+        assert!(sil_child.is_cancelled());
+
+        let gen_token = tokio_util::sync::CancellationToken::new();
+        let gen_child = gen_token.clone();
+        state.active_gen = Some(gen_token);
+        state.active_generation_id = Some("gen_vad".into());
+        assert_eq!(
+            handle_vad_speech_start(&mut state),
+            vec![PipelineAction::BargeIn {
+                generation_id: "gen_vad".into(),
+            }]
+        );
+        assert!(!gen_child.is_cancelled());
+        assert!(state.active_gen.is_some());
+    }
+
+    #[test]
+    fn stale_response_complete_after_new_dispatch_is_dropped() {
+        let mut state = fresh_state();
+        let _ = handle_user_intent(
             &mut state,
-            None,
+            1,
+            UserInputChannel::Typed,
+            Some((2, "gen_1")),
             trigger_ref("inp_1", "user_input"),
-            "voice hello",
+            "first",
             true,
-            false,
             &[],
             vec![],
             vec![],
             &[],
         );
+        let _ = handle_sentence(&mut state, "gen_1", "first partial");
+        let _ = handle_user_intent(
+            &mut state,
+            3,
+            UserInputChannel::Typed,
+            Some((4, "gen_2")),
+            trigger_ref("inp_2", "user_input"),
+            "second",
+            true,
+            &[],
+            vec![],
+            vec![],
+            &[],
+        );
+        let gen2_token = tokio_util::sync::CancellationToken::new();
+        let gen2_child = gen2_token.clone();
+        state.active_gen = Some(gen2_token);
+        let _ = handle_sentence(&mut state, "gen_2", "second partial");
 
-        assert!(actions.contains(&PipelineAction::SendUserInput {
-            text: "voice hello".into(),
-        }));
-        assert!(!actions
-            .iter()
-            .any(|a| matches!(a, PipelineAction::DispatchTalker { .. })));
-        assert!(state.active_silence.is_none());
-        assert!(child.is_cancelled());
+        let stale = handle_response_complete(&mut state, "gen_1", 2, true, &[]);
+        assert!(stale.is_empty());
+        assert!(!gen2_child.is_cancelled());
+        assert_eq!(state.active_generation_id.as_deref(), Some("gen_2"));
+        assert_eq!(state.current_response, "second partial ");
     }
 
     #[test]
@@ -727,6 +886,7 @@ mod tests {
                 assert!(handle_response_complete(
                     &mut state,
                     bad_id,
+                    99,
                     false,
                     &[trigger_record("inp_1", "user_input", Some("hi"))]
                 )
@@ -738,13 +898,29 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_paths_track_active_gen_across_tool_reasoner_and_silence() {
+    fn dispatch_paths_and_gating_for_tool_reasoner_and_silence() {
         let mut state = fresh_state();
+
+        // Tool result clears active gen when Talker is not ready.
+        state.active_generation_id = Some("gen_user".into());
+        assert!(handle_tool_result(
+            &mut state,
+            None,
+            trigger_ref("res_0", "tool_result"),
+            "req_0",
+            "ok",
+            false,
+            vec![],
+            vec![],
+            &[],
+        )
+        .is_empty());
+        assert!(state.active_generation_id.is_none());
 
         state.active_generation_id = Some("gen_user".into());
         let tool_actions = handle_tool_result(
             &mut state,
-            Some("gen_tool"),
+            Some((10, "gen_tool")),
             trigger_ref("res_1", "tool_result"),
             "req_1",
             "ok",
@@ -757,12 +933,36 @@ mod tests {
         assert_eq!(state.active_generation_id.as_deref(), Some("gen_tool"));
         assert!(handle_sentence(&mut state, "gen_user", "late").is_empty());
         assert!(!handle_sentence(&mut state, "gen_tool", "current").is_empty());
-        assert!(!handle_response_complete(&mut state, "gen_tool", false, &[]).is_empty());
+        assert!(!handle_response_complete(&mut state, "gen_tool", 10, false, &[]).is_empty());
         assert!(state.active_generation_id.is_none());
+
+        // Reasoner step filtering / generating / not-ready gates.
+        assert!(handle_reasoner_step(
+            &mut state,
+            Some((11, "gen_step")),
+            trigger_ref("rev_0", "reasoner_step"),
+            "tsk_1",
+            "filtered",
+            false,
+            true,
+            vec![],
+        )
+        .is_empty());
+        assert!(handle_reasoner_step(
+            &mut state,
+            None,
+            trigger_ref("rev_0", "reasoner_step"),
+            "tsk_1",
+            "offline",
+            true,
+            false,
+            vec![],
+        )
+        .is_empty());
 
         let step_actions = handle_reasoner_step(
             &mut state,
-            Some("gen_step"),
+            Some((11, "gen_step")),
             trigger_ref("rev_step", "reasoner_step"),
             "tsk_1",
             "working",
@@ -772,10 +972,32 @@ mod tests {
         );
         assert_eq!(step_actions.len(), 1);
         assert_eq!(state.active_generation_id.as_deref(), Some("gen_step"));
+        assert!(handle_reasoner_step(
+            &mut state,
+            Some((12, "gen_step_2")),
+            trigger_ref("rev_2", "reasoner_step"),
+            "tsk_1",
+            "busy",
+            true,
+            true,
+            vec![],
+        )
+        .is_empty());
+        assert!(handle_silence(
+            &mut state,
+            Some((12, "gen_sil")),
+            trigger_ref("sil_0", "silence_trigger"),
+            Duration::from_secs(30),
+            true,
+            true,
+            vec![],
+            vec![],
+        )
+        .is_empty());
 
         let comp_actions = handle_reasoner_completed(
             &mut state,
-            Some("gen_comp"),
+            Some((13, "gen_comp")),
             trigger_ref("rev_done", "reasoner_result"),
             "tsk_1",
             "done",
@@ -786,11 +1008,47 @@ mod tests {
         );
         assert_eq!(comp_actions.len(), 1);
         assert_eq!(state.active_generation_id.as_deref(), Some("gen_comp"));
-        assert!(!handle_response_complete(&mut state, "gen_comp", false, &[]).is_empty());
+        assert!(!handle_response_complete(&mut state, "gen_comp", 13, false, &[]).is_empty());
+
+        assert!(handle_reasoner_completed(
+            &mut state,
+            None,
+            trigger_ref("rev_done2", "reasoner_result"),
+            "tsk_2",
+            "done",
+            false,
+            vec![],
+            vec![],
+            &[],
+        )
+        .is_empty());
+
+        assert!(handle_silence(
+            &mut state,
+            Some((14, "gen_sil_off")),
+            trigger_ref("sil_off", "silence_trigger"),
+            Duration::from_secs(30),
+            false,
+            true,
+            vec![],
+            vec![],
+        )
+        .is_empty());
+        assert!(handle_silence(
+            &mut state,
+            None,
+            trigger_ref("sil_nr", "silence_trigger"),
+            Duration::from_secs(30),
+            true,
+            false,
+            vec![],
+            vec![],
+        )
+        .is_empty());
 
         let silence_actions = handle_silence(
             &mut state,
-            Some("gen_sil"),
+            Some((14, "gen_sil")),
             trigger_ref("sil_1", "silence_trigger"),
             Duration::from_secs(30),
             true,
@@ -800,7 +1058,7 @@ mod tests {
         );
         assert_eq!(silence_actions.len(), 1);
         assert_eq!(state.active_generation_id.as_deref(), Some("gen_sil"));
-        assert!(!handle_response_complete(&mut state, "gen_sil", false, &[]).is_empty());
+        assert!(!handle_response_complete(&mut state, "gen_sil", 14, false, &[]).is_empty());
         assert!(handle_sentence(&mut state, "gen_sil", "too late").is_empty());
     }
 }

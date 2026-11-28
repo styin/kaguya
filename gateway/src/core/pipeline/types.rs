@@ -7,7 +7,7 @@
 use tokio_util::sync::CancellationToken;
 
 use crate::core::types::DispatchKind;
-use crate::storage::events::TriggerRef;
+use crate::storage::events::{TriggerRef, UserInputChannel};
 use kaguya_protocol::proto;
 
 /// Mutable session state shared between the orchestrator, handlers,
@@ -16,6 +16,8 @@ use kaguya_protocol::proto;
 pub struct SessionState {
     /// Opaque, non-empty identifier of the active Talker generation, if any.
     pub active_generation_id: Option<String>,
+    /// Authoritative SQLite sequence number of the active Talker generation, if any.
+    pub active_generation_seq: Option<u64>,
     /// Trigger records that initiated the active generation.
     pub active_generation_triggers: Vec<TriggerRef>,
     /// Normalized emotion tags emitted during the active generation.
@@ -43,6 +45,7 @@ impl SessionState {
     pub fn new(initial_memory_md: String) -> Self {
         Self {
             active_generation_id: None,
+            active_generation_seq: None,
             active_generation_triggers: Vec::new(),
             active_generation_emotions: Vec::new(),
             active_generation_retrieved_memory_ids: Vec::new(),
@@ -70,11 +73,13 @@ impl SessionState {
     pub fn begin_generation(
         &mut self,
         generation_id: String,
+        seq: u64,
         triggers: Vec<TriggerRef>,
         retrieved_memory_ids: Vec<String>,
     ) {
         self.cancel_active_gen();
         self.active_generation_id = Some(generation_id);
+        self.active_generation_seq = Some(seq);
         self.active_generation_triggers = triggers;
         self.active_generation_retrieved_memory_ids = retrieved_memory_ids;
     }
@@ -85,6 +90,7 @@ impl SessionState {
             t.cancel();
         }
         self.active_generation_id = None;
+        self.active_generation_seq = None;
         self.active_generation_triggers.clear();
         self.active_generation_emotions.clear();
         self.active_generation_retrieved_memory_ids.clear();
@@ -122,7 +128,9 @@ pub enum PipelineAction {
 
     // ── Output ──
     SendResponseStarted {
+        seq: u64,
         generation_id: String,
+        triggered_by: Vec<TriggerRef>,
     },
     SendSentence {
         generation_id: String,
@@ -133,12 +141,16 @@ pub enum PipelineAction {
         emotion: String,
     },
     SendResponseComplete {
+        seq: u64,
         generation_id: String,
         was_interrupted: bool,
     },
     /// Echo user input to WebSocket clients.
     SendUserInput {
+        seq: u64,
+        input_id: String,
         text: String,
+        channel: UserInputChannel,
     },
 
     // ── Tool / Reasoner ──
@@ -226,6 +238,7 @@ mod tests {
 
         state.begin_generation(
             "gen_2".into(),
+            2,
             vec![TriggerRef {
                 id: "inp_1".into(),
                 kind: "user_input".into(),

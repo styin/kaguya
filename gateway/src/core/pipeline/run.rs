@@ -27,10 +27,9 @@ async fn finalize_active_generation(
     session: &mut SessionState,
     outcome: &str,
     default_interrupt_reason: Option<&str>,
-) {
-    let Some(generation_id) = session.active_generation_id.clone() else {
-        return;
-    };
+) -> Option<(u64, String)> {
+    let generation_id = session.active_generation_id.clone()?;
+    let fallback_seq = session.active_generation_seq.unwrap_or(0);
     let (content, unspoken_text) = if outcome == OUTCOME_INTERRUPTED {
         match &session.active_generation_barge_in {
             Some((spoken, unspoken)) => (
@@ -50,7 +49,7 @@ async fn finalize_active_generation(
         .active_generation_interrupt_reason
         .as_deref()
         .or(default_interrupt_reason);
-    if let Err(error) = event_store
+    let seq = match event_store
         .complete_generation(
             &generation_id,
             content.as_deref(),
@@ -62,8 +61,14 @@ async fn finalize_active_generation(
         )
         .await
     {
-        error!(%generation_id, %error, "failed to finalize superseded generation in SQLite");
-    }
+        Ok(Some(seq)) => seq,
+        Ok(None) => fallback_seq,
+        Err(error) => {
+            error!(%generation_id, %error, "failed to finalize superseded generation in SQLite");
+            fallback_seq
+        }
+    };
+    Some((seq, generation_id))
 }
 
 pub async fn run(
@@ -92,8 +97,7 @@ pub async fn run(
                 match ctrl {
                     ControlSignal::Stop => {
                         info!("P0: STOP");
-                        let interrupted_generation = session.active_generation_id.clone();
-                        finalize_active_generation(
+                        let interrupted = finalize_active_generation(
                             event_store,
                             &mut session,
                             OUTCOME_INTERRUPTED,
@@ -103,19 +107,19 @@ pub async fn run(
                         if let Err(error) = event_store.interrupt_active_tasks().await {
                             error!(%error, "failed to mark active tasks interrupted in SQLite");
                         }
-                        if let Some(generation_id) = interrupted_generation.as_deref() {
+                        if let Some((_, ref generation_id)) = interrupted {
                             talker.barge_in(generation_id).await;
                         }
                         session.cancel_active_gen();
                         session.cancel_active_silence();
                         reasoner.cancel_all().await;
-                        if let Some(generation_id) = interrupted_generation {
-                            pipeline.output.send_response_complete(&generation_id, true);
+                        if let Some((seq, generation_id)) = interrupted {
+                            pipeline.output.send_response_complete(seq, &generation_id, true);
                         }
                     }
                     ControlSignal::Shutdown => {
                         info!("P0: SHUTDOWN");
-                        finalize_active_generation(
+                        let _ = finalize_active_generation(
                             event_store,
                             &mut session,
                             OUTCOME_ABANDONED,
@@ -247,7 +251,8 @@ pub async fn run(
                                 .clone()
                                 .unwrap_or_else(|| "vad_barge_in".into())
                         });
-                        if let Err(error) = event_store
+                        let fallback_seq = session.active_generation_seq.unwrap_or(0);
+                        let completed_seq = match event_store
                             .complete_generation(
                                 generation_id,
                                 final_content.as_deref(),
@@ -259,8 +264,13 @@ pub async fn run(
                             )
                             .await
                         {
-                            error!(%generation_id, %error, "failed to persist generation completion");
-                        }
+                            Ok(Some(seq)) => seq,
+                            Ok(None) => fallback_seq,
+                            Err(error) => {
+                                error!(%generation_id, %error, "failed to persist generation completion");
+                                fallback_seq
+                            }
+                        };
                         let triggers = match event_store.triggers_for_generation(generation_id).await {
                             Ok(t) => t,
                             Err(error) => {
@@ -271,6 +281,7 @@ pub async fn run(
                         handlers::handle_response_complete(
                             &mut session,
                             generation_id,
+                            completed_seq,
                             rc.was_interrupted,
                             &triggers,
                         )
@@ -301,7 +312,6 @@ pub async fn run(
                     }
                     _ => continue,
                 };
-                let is_voice = channel == UserInputChannel::Voice;
                 info!(text = %text, ?channel, "P1: user intent");
 
                 let recorded = match event_store
@@ -323,9 +333,12 @@ pub async fn run(
 
                 if recorded.deduplicated {
                     info!(input_id = %recorded.id, "duplicate client_msg_id suppressed");
-                    if is_voice {
-                        pipeline.output.send_user_input(&recorded.content);
-                    }
+                    pipeline.output.send_user_input_echo(
+                        recorded.seq,
+                        &recorded.id,
+                        &recorded.content,
+                        recorded.channel,
+                    );
                     continue;
                 }
 
@@ -341,20 +354,19 @@ pub async fn run(
                     let rag_started = std::time::Instant::now();
                     let retrieval = rag.retrieve(&text).await;
                     let rag_elapsed_ms = rag_started.elapsed().as_millis() as u64;
-                    let recent = match event_store.recent_for_prompt(Some(recorded.seq)).await {
-                        Ok(history) => history,
+                    match event_store.recent_for_prompt(Some(recorded.seq)).await {
+                        Ok(history) => (
+                            retrieval,
+                            history,
+                            tools.definitions(),
+                            reasoner.active_tasks().await,
+                            Some(rag_elapsed_ms),
+                        ),
                         Err(error) => {
-                            error!(%error, "failed to read prompt history; rejecting P1 dispatch");
-                            continue;
+                            error!(%error, "failed to read prompt history; skipping P1 dispatch in degraded mode");
+                            (retrieval, vec![], vec![], vec![], None)
                         }
-                    };
-                    (
-                        retrieval,
-                        recent,
-                        tools.definitions(),
-                        reasoner.active_tasks().await,
-                        Some(rag_elapsed_ms),
-                    )
+                    }
                 } else {
                     (vec![], vec![], vec![], vec![], None)
                 };
@@ -373,19 +385,24 @@ pub async fn run(
                     retrieved_memory_ids.push(result.id.clone());
                 }
 
-                let gen_record = if ready {
+                let gen_record = if rag_elapsed_ms.is_some() {
                     match event_store
                         .begin_generation(&[recorded.id.clone()], &retrieved_memory_ids)
                         .await
                     {
                         Ok(gen_rec) => {
-                            finalize_active_generation(
+                            if let Some((old_seq, old_gen_id)) = finalize_active_generation(
                                 event_store,
                                 &mut session,
                                 OUTCOME_INTERRUPTED,
                                 Some("preempted"),
                             )
-                            .await;
+                            .await
+                            {
+                                pipeline
+                                    .output
+                                    .send_response_complete(old_seq, &old_gen_id, true);
+                            }
                             Some(gen_rec)
                         }
                         Err(error) => {
@@ -421,10 +438,11 @@ pub async fn run(
                 };
                 let actions = handlers::handle_user_intent(
                     &mut session,
-                    gen_record.as_ref().map(|g| g.id.as_str()),
+                    recorded.seq,
+                    recorded.channel,
+                    gen_record.as_ref().map(|g| (g.seq, g.id.as_str())),
                     trigger_ref,
                     &text,
-                    is_voice,
                     ready && gen_record.is_some(),
                     &retrieval,
                     recent,
@@ -470,7 +488,7 @@ pub async fn run(
                             }
                         };
                         let ready = talker.is_ready();
-                        let (gen_id, recent) = if ready {
+                        let (gen_rec, recent) = if ready {
                             let recent = match event_store.recent_for_prompt(Some(result_rec.seq)).await {
                                 Ok(h) => h,
                                 Err(error) => {
@@ -480,14 +498,19 @@ pub async fn run(
                             };
                             match event_store.begin_generation(&[result_rec.id.clone()], &[]).await {
                                 Ok(gen_rec) => {
-                                    finalize_active_generation(
+                                    if let Some((old_seq, old_gen_id)) = finalize_active_generation(
                                         event_store,
                                         &mut session,
                                         OUTCOME_INTERRUPTED,
                                         Some("preempted"),
                                     )
-                                    .await;
-                                    (Some(gen_rec.id), recent)
+                                    .await
+                                    {
+                                        pipeline
+                                            .output
+                                            .send_response_complete(old_seq, &old_gen_id, true);
+                                    }
+                                    (Some(gen_rec), recent)
                                 }
                                 Err(error) => {
                                     error!(%error, "failed to persist tool continuation generation");
@@ -501,14 +524,14 @@ pub async fn run(
                         let tasks = reasoner.active_tasks().await;
                         handlers::handle_tool_result(
                             &mut session,
-                            gen_id.as_deref(),
+                            gen_rec.as_ref().map(|g| (g.seq, g.id.as_str())),
                             TriggerRef {
                                 id: result_rec.id,
                                 kind: "tool_result".into(),
                             },
                             &request_id,
                             &content,
-                            ready && gen_id.is_some(),
+                            ready && gen_rec.is_some(),
                             recent,
                             tool_defs,
                             &tasks,
@@ -552,7 +575,7 @@ pub async fn run(
                         };
                         handlers::handle_reasoner_step(
                             &mut session,
-                            Some(&gen_rec.id),
+                            Some((gen_rec.seq, gen_rec.id.as_str())),
                             TriggerRef {
                                 id: step_rec.id,
                                 kind: "reasoner_step".into(),
@@ -577,7 +600,7 @@ pub async fn run(
                             }
                         };
                         let ready = talker.is_ready();
-                        let (gen_id, recent) = if ready {
+                        let (gen_rec, recent) = if ready {
                             let recent = match event_store.recent_for_prompt(Some(res_rec.seq)).await {
                                 Ok(h) => h,
                                 Err(error) => {
@@ -587,14 +610,19 @@ pub async fn run(
                             };
                             match event_store.begin_generation(&[res_rec.id.clone()], &[]).await {
                                 Ok(gen_rec) => {
-                                    finalize_active_generation(
+                                    if let Some((old_seq, old_gen_id)) = finalize_active_generation(
                                         event_store,
                                         &mut session,
                                         OUTCOME_INTERRUPTED,
                                         Some("preempted"),
                                     )
-                                    .await;
-                                    (Some(gen_rec.id), recent)
+                                    .await
+                                    {
+                                        pipeline
+                                            .output
+                                            .send_response_complete(old_seq, &old_gen_id, true);
+                                    }
+                                    (Some(gen_rec), recent)
                                 }
                                 Err(error) => {
                                     error!(%error, "failed to persist reasoner result generation");
@@ -608,14 +636,14 @@ pub async fn run(
                         let tasks = reasoner.active_tasks().await;
                         handlers::handle_reasoner_completed(
                             &mut session,
-                            gen_id.as_deref(),
+                            gen_rec.as_ref().map(|g| (g.seq, g.id.as_str())),
                             TriggerRef {
                                 id: res_rec.id,
                                 kind: "reasoner_result".into(),
                             },
                             &task_id,
                             &summary,
-                            ready && gen_id.is_some(),
+                            ready && gen_rec.is_some(),
                             recent,
                             tool_defs,
                             &tasks,
@@ -634,7 +662,7 @@ pub async fn run(
                             }
                         };
                         let ready = talker.is_ready();
-                        let (gen_id, recent) = if ready {
+                        let (gen_rec, recent) = if ready {
                             let recent = match event_store.recent_for_prompt(Some(fail_rec.seq)).await {
                                 Ok(h) => h,
                                 Err(error) => {
@@ -644,14 +672,19 @@ pub async fn run(
                             };
                             match event_store.begin_generation(&[fail_rec.id.clone()], &[]).await {
                                 Ok(gen_rec) => {
-                                    finalize_active_generation(
+                                    if let Some((old_seq, old_gen_id)) = finalize_active_generation(
                                         event_store,
                                         &mut session,
                                         OUTCOME_INTERRUPTED,
                                         Some("preempted"),
                                     )
-                                    .await;
-                                    (Some(gen_rec.id), recent)
+                                    .await
+                                    {
+                                        pipeline
+                                            .output
+                                            .send_response_complete(old_seq, &old_gen_id, true);
+                                    }
+                                    (Some(gen_rec), recent)
                                 }
                                 Err(error) => {
                                     error!(%error, "failed to persist reasoner failure generation");
@@ -665,13 +698,13 @@ pub async fn run(
                         let tasks = reasoner.active_tasks().await;
                         handlers::handle_reasoner_failed(
                             &mut session,
-                            gen_id.as_deref(),
+                            gen_rec.as_ref().map(|g| (g.seq, g.id.as_str())),
                             TriggerRef {
                                 id: fail_rec.id,
                                 kind: "reasoner_failure".into(),
                             },
                             proto::ReasonerFailure { task_id, message, code },
-                            ready && gen_id.is_some(),
+                            ready && gen_rec.is_some(),
                             recent,
                             tool_defs,
                             &tasks,
@@ -726,7 +759,7 @@ pub async fn run(
                     let tool_defs = tools.definitions();
                     let actions = handlers::handle_silence(
                         &mut session,
-                        Some(&gen_rec.id),
+                        Some((gen_rec.seq, gen_rec.id.as_str())),
                         TriggerRef {
                             id: sil_rec.id,
                             kind: "silence_trigger".into(),

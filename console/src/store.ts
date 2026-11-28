@@ -4,6 +4,7 @@ import type {
   EgressMessage,
   GenerationEntry,
   IngressMessage,
+  InputEntry,
   SessionInitEvent,
   TranscriptEntry,
   WsEvent,
@@ -17,6 +18,8 @@ export interface AppState {
   wsStatus: WsStatus;
   wsOpenedAt: number | null;
   sessionIdentity: SessionInitEvent["data"] | null;
+  lastSessionKey: string | null;
+  lastSeq: number;
 
   selectedEntryId: string | null;
   logsCollapsed: boolean;
@@ -31,6 +34,8 @@ const initial: AppState = {
   wsStatus: "disconnected",
   wsOpenedAt: null,
   sessionIdentity: null,
+  lastSessionKey: null,
+  lastSeq: 0,
   selectedEntryId: null,
   logsCollapsed: false,
   searchQuery: "",
@@ -83,12 +88,42 @@ function pushEvent(ev: WsEvent): void {
   setState({ events: pushRing(state.events, ev) });
 }
 
+function extractMessageSeq(msg: EgressMessage): number {
+  switch (msg.event_type) {
+    case "transcript_replay":
+      return msg.data.up_to_seq;
+    case "user_input":
+    case "response_started":
+    case "response_complete":
+      return msg.data.seq;
+    default:
+      return 0;
+  }
+}
+
 export const actions = {
   recordWsIn(msg: EgressMessage): void {
     const event: WsEvent = { kind: "ws_in", ts: Date.now(), msg };
+    if (msg.event_type === "session_init") {
+      const sessionKey = `${msg.data.instance_id}:${msg.data.session_id}`;
+      const resetSession =
+        state.lastSessionKey !== null && state.lastSessionKey !== sessionKey;
+      const baseEvents = resetSession ? [] : state.events;
+      const baseLastSeq = resetSession ? 0 : state.lastSeq;
+      setState({
+        events: pushRing(baseEvents, event),
+        sessionIdentity: msg.data,
+        lastSessionKey: sessionKey,
+        lastSeq: baseLastSeq,
+        ...(resetSession ? { selectedEntryId: null } : {}),
+      });
+      return;
+    }
+
+    const nextSeq = Math.max(state.lastSeq, extractMessageSeq(msg));
     setState({
       events: pushRing(state.events, event),
-      ...(msg.event_type === "session_init" ? { sessionIdentity: msg.data } : {}),
+      lastSeq: nextSeq,
     });
   },
   recordWsOut(msg: IngressMessage): void {
@@ -120,62 +155,164 @@ export const actions = {
 export function selectTranscript(events: WsEvent[]): TranscriptEntry[] {
   const entries: TranscriptEntry[] = [];
   const assistantById = new Map<string, GenerationEntry>();
+  const userById = new Map<string, InputEntry>();
 
   for (const ev of events) {
-    if (ev.kind === "ws_in") {
-      const m = ev.msg;
-      switch (m.event_type) {
-        case "response_started": {
+    if (ev.kind !== "ws_in") continue;
+    const m = ev.msg;
+    switch (m.event_type) {
+      case "transcript_replay": {
+        for (const item of m.data.entries) {
+          if (item.kind === "user_input") {
+            if (!userById.has(item.input_id)) {
+              const entry: InputEntry = {
+                kind: "user",
+                input_id: item.input_id,
+                seq: item.seq,
+                ts: item.created_at_ms,
+                text: item.text,
+                channel: item.channel,
+              };
+              userById.set(item.input_id, entry);
+              entries.push(entry);
+            }
+          } else {
+            const interrupted = item.outcome === "interrupted";
+            const completeAt =
+              item.completed_at_ms ??
+              (item.outcome !== null ? item.created_at_ms : null);
+            const sentences = item.content
+              ? [{ text: item.content, ts: completeAt ?? item.created_at_ms }]
+              : [];
+            const emotion =
+              item.emotions.length > 0
+                ? item.emotions[item.emotions.length - 1]
+                : undefined;
+
+            const existing = assistantById.get(item.generation_id);
+            if (existing) {
+              existing.seq = item.seq;
+              existing.triggered_by = item.triggered_by;
+              existing.started_at = item.created_at_ms;
+              existing.complete_at = completeAt;
+              existing.interrupted = interrupted;
+              existing.outcome = item.outcome;
+              if (sentences.length > 0) {
+                existing.sentences = sentences;
+              }
+              if (emotion !== undefined) {
+                existing.emotion = emotion;
+              }
+            } else {
+              const entry: GenerationEntry = {
+                kind: "assistant",
+                seq: item.seq,
+                generation_id: item.generation_id,
+                triggered_by: item.triggered_by,
+                started_at: item.created_at_ms,
+                complete_at: completeAt,
+                interrupted,
+                outcome: item.outcome,
+                sentences,
+                ...(emotion !== undefined ? { emotion } : {}),
+              };
+              assistantById.set(item.generation_id, entry);
+              entries.push(entry);
+            }
+          }
+        }
+        break;
+      }
+      case "response_started": {
+        const existing = assistantById.get(m.data.generation_id);
+        if (existing) {
+          existing.seq = m.data.seq;
+          existing.triggered_by = m.data.triggered_by;
+        } else {
           const entry: GenerationEntry = {
             kind: "assistant",
+            seq: m.data.seq,
             generation_id: m.data.generation_id,
+            triggered_by: m.data.triggered_by,
             started_at: ev.ts,
             complete_at: null,
             interrupted: false,
+            outcome: null,
             sentences: [],
           };
           assistantById.set(m.data.generation_id, entry);
           entries.push(entry);
-          break;
         }
-        case "sentence": {
-          // Preserve the validated output-envelope generation, including delayed output.
-          const open = assistantById.get(m.data.generation_id);
-          if (open) open.sentences.push({ text: m.data.text, ts: ev.ts });
-          break;
-        }
-        case "emotion": {
-          const open = assistantById.get(m.data.generation_id);
-          if (open) open.emotion = m.data.emotion;
-          break;
-        }
-        case "response_complete": {
-          const entry = assistantById.get(m.data.generation_id);
-          if (entry) {
-            entry.complete_at = ev.ts;
-            entry.interrupted = m.data.interrupted;
-          }
-          break;
-        }
-        case "user_input": {
-          entries.push({ kind: "user", ts: ev.ts, text: m.data.text, source: "voice" });
-          break;
-        }
+        break;
       }
-    } else if (ev.kind === "ws_out" && ev.msg.type === "text") {
-      entries.push({ kind: "user", ts: ev.ts, text: ev.msg.content, source: "typed" });
+      case "sentence": {
+        // Preserve the validated output-envelope generation, including delayed output.
+        const open = assistantById.get(m.data.generation_id);
+        if (open) open.sentences.push({ text: m.data.text, ts: ev.ts });
+        break;
+      }
+      case "emotion": {
+        const open = assistantById.get(m.data.generation_id);
+        if (open) open.emotion = m.data.emotion;
+        break;
+      }
+      case "response_complete": {
+        const entry = assistantById.get(m.data.generation_id);
+        if (entry) {
+          entry.complete_at = ev.ts;
+          entry.interrupted = m.data.interrupted;
+          entry.outcome = m.data.interrupted ? "interrupted" : "completed";
+        }
+        break;
+      }
+      case "user_input": {
+        if (!userById.has(m.data.input_id)) {
+          const entry: InputEntry = {
+            kind: "user",
+            input_id: m.data.input_id,
+            seq: m.data.seq,
+            ts: ev.ts,
+            text: m.data.text,
+            channel: m.data.channel,
+          };
+          userById.set(m.data.input_id, entry);
+          entries.push(entry);
+        }
+        break;
+      }
     }
   }
 
   return entries;
 }
 
-
+export function selectReconnectSinceSeq(events: WsEvent[], lastSeq: number): number {
+  const entries = selectTranscript(events);
+  let minInFlightSeq: number | null = null;
+  for (const entry of entries) {
+    if (
+      entry.kind === "assistant" &&
+      entry.complete_at === null &&
+      entry.outcome === null &&
+      entry.seq > 0
+    ) {
+      minInFlightSeq =
+        minInFlightSeq === null ? entry.seq : Math.min(minInFlightSeq, entry.seq);
+    }
+  }
+  return minInFlightSeq !== null ? Math.max(0, minInFlightSeq - 1) : lastSeq;
+}
 
 export function selectStreamingGeneration(entries: TranscriptEntry[]): GenerationEntry | null {
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];
-    if (entry.kind === "assistant" && entry.complete_at === null) return entry;
+    if (
+      entry.kind === "assistant" &&
+      entry.complete_at === null &&
+      entry.outcome === null
+    ) {
+      return entry;
+    }
   }
   return null;
 }

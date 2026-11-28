@@ -31,11 +31,13 @@ An end-to-end telemetry test should prove four things:
 4. The HTTP snapshot, SSE stream, and metrics snapshot expose the event and
    derived counters to clients.
 
-Useful correlation fields:
+Useful correlation fields (`snake_case`):
 
 - `instance_id` / `session_id`: the configured pair in the HTTP telemetry envelope.
-- `generation_id`: the Talker generation when applicable.
+- `input_id`: the triggering `user_input` record ID when applicable (`rag.retrieve.completed`).
+- `generation_id`: the Talker generation when applicable (`talker.dispatch.started` also records `trigger_ids` inside `fields`).
 - `request_id`: the tool call when applicable.
+- `task_id`: the delegated Reasoner task when applicable.
 - `allocation_id`: the sandbox allocation when applicable.
 - `tool`, `backend`, `handle`: operation-specific log/event fields.
 
