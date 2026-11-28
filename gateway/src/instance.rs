@@ -182,7 +182,7 @@ fn copy_file_durable(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn copy_db(source: &Path, target: &Path) -> Result<()> {
+fn copy_db(source: &Path, target: &Path, rebind_session: Option<(&str, &str)>) -> Result<()> {
     if !source.try_exists()? {
         return Ok(());
     }
@@ -193,6 +193,32 @@ fn copy_db(source: &Path, target: &Path) -> Result<()> {
         rusqlite::Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     connection.execute("VACUUM main INTO ?1", [destination])?;
     drop(connection);
+    if let Some((old_session_id, new_session_id)) = rebind_session {
+        let staged = rusqlite::Connection::open(target)?;
+        staged.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        let user_version: u32 = staged.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if user_version > crate::storage::CURRENT_SCHEMA_VERSION {
+            bail!(
+                "unsupported kaguya.db schema version {user_version} (max supported: {})",
+                crate::storage::CURRENT_SCHEMA_VERSION
+            );
+        }
+        let has_event_records: bool = staged.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'event_records')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_event_records {
+            staged.execute(
+                "UPDATE event_records SET session_id = ?1 WHERE session_id = ?2",
+                rusqlite::params![new_session_id, old_session_id],
+            )?;
+        }
+        drop(staged);
+    }
     let synced = OpenOptions::new()
         .read(true)
         .write(true)
@@ -319,12 +345,12 @@ fn create_instance(
     identity: InstanceIdentity,
     soul: &Path,
     persona: &Path,
-    db: Option<&Path>,
+    db: Option<(&Path, &str)>,
 ) -> Result<(InstanceIdentity, PathBuf)> {
     readable_file(soul, "persona SOUL.md source")?;
     readable_file(persona, "persona IDENTITY.md source")?;
     let expect_db = match db {
-        Some(db_path) if db_path.try_exists()? => {
+        Some((db_path, _)) if db_path.try_exists()? => {
             readable_file(db_path, "RAG snapshot source")?;
             true
         }
@@ -369,8 +395,12 @@ fn create_instance(
     copy_file_durable(soul, &staging.path.join("SOUL.md"))?;
     copy_file_durable(persona, &staging.path.join("IDENTITY.md"))?;
     if expect_db {
-        if let Some(db_path) = db {
-            copy_db(db_path, &staging.path.join("kaguya.db"))?;
+        if let Some((db_path, source_session_id)) = db {
+            copy_db(
+                db_path,
+                &staging.path.join("kaguya.db"),
+                Some((source_session_id, identity.default_session_id.as_str())),
+            )?;
         }
     }
 
@@ -426,7 +456,10 @@ pub fn fork_instance(selection: &DeploymentSelection) -> Result<(InstanceIdentit
         InstanceIdentity::new(),
         &source.paths.soul,
         &source.paths.persona_identity,
-        Some(&source.paths.rag_db),
+        Some((
+            &source.paths.rag_db,
+            source.identity.default_session_id.as_str(),
+        )),
     )
 }
 
@@ -665,7 +698,7 @@ mod tests {
             fixed.clone(),
             &root.join("soul.md"),
             &root.join("persona.md"),
-            Some(&root.join("corrupt.db")),
+            Some((&root.join("corrupt.db"), fixed.default_session_id.as_str())),
         )
         .unwrap_err();
         assert!(!err.to_string().is_empty());
@@ -688,6 +721,102 @@ mod tests {
         .is_err());
         assert!(!instances_dir.join(&missing_fixed.instance_id).exists());
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fork_instance_rebinds_event_records_session_id_and_preserves_soft_delete() {
+        use crate::rag::store::{MemoryEntry, MemoryType, RagStore};
+        use crate::storage::events::{EventStore, UserInputChannel, OUTCOME_COMPLETED};
+        use crate::storage::KaguyaDb;
+
+        let root = std::env::temp_dir().join(format!("kaguya-fork-events-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("gateway.toml"), "# component fixture").unwrap();
+        fs::write(root.join("soul.md"), "soul").unwrap();
+        fs::write(root.join("persona.md"), "persona").unwrap();
+        let mut config = GatewayConfig::default();
+        config.files.soul_path = root.join("soul.md");
+        config.files.identity_path = root.join("persona.md");
+
+        let unselected = deployment(&root, None);
+        let (src_id, src_manifest) = init_instance(&unselected, &config).unwrap();
+        let src_db_path = src_manifest.parent().unwrap().join("kaguya.db");
+        let (inp_id, gen_id) = {
+            let db = KaguyaDb::open(&src_db_path).unwrap();
+            let store = EventStore::new(db.clone(), src_id.default_session_id.clone(), 10);
+            let rag = RagStore::from_db(db);
+            let inp = store
+                .record_user_input("I prefer Rust", UserInputChannel::Typed, None, None, None)
+                .await
+                .unwrap();
+            let gen_rec = store
+                .begin_generation(&[inp.id.clone()], &[])
+                .await
+                .unwrap();
+            store
+                .complete_generation(
+                    &gen_rec.id,
+                    Some("Noted your Rust preference."),
+                    OUTCOME_COMPLETED,
+                    None,
+                    None,
+                    &[],
+                    &[],
+                )
+                .await
+                .unwrap();
+            rag.insert_memory_with_sources(
+                &MemoryEntry {
+                    id: "mem-fork-1".into(),
+                    content: "User prefers Rust".into(),
+                    memory_type: MemoryType::Preference,
+                    created_at: 1000,
+                },
+                &[inp.id.clone(), gen_rec.id.clone()],
+            )
+            .await
+            .unwrap();
+            (inp.id, gen_rec.id)
+        };
+
+        let selected = deployment(
+            &root,
+            Some(&format!("instances/{}/instance.toml", src_id.instance_id)),
+        );
+        let (fork_id, fork_manifest) = fork_instance(&selected).unwrap();
+        let fork_dir = fork_manifest.parent().unwrap();
+        assert!(!fork_dir.join("kaguya.db-wal").exists());
+        assert!(!fork_dir.join("kaguya.db-shm").exists());
+
+        let fork_db = KaguyaDb::open(fork_dir.join("kaguya.db")).unwrap();
+        let fork_store = EventStore::new(fork_db.clone(), fork_id.default_session_id.clone(), 10);
+        let fork_rag = RagStore::from_db(fork_db);
+
+        let replay = fork_store.transcript_replay(0).await.unwrap();
+        assert_eq!(replay.entries.len(), 2);
+        let prompt = fork_store.recent_for_prompt(None).await.unwrap();
+        assert_eq!(prompt.len(), 2);
+        assert!(fork_rag.get_memory("mem-fork-1").await.is_some());
+
+        // Soft-deleting both source records in the fork cascades only within the fork DB.
+        assert_eq!(fork_store.soft_delete_record(&inp_id).await.unwrap(), 0);
+        assert_eq!(fork_store.soft_delete_record(&gen_id).await.unwrap(), 1);
+        assert!(fork_rag.get_memory("mem-fork-1").await.is_none());
+
+        drop(fork_rag);
+        drop(fork_store);
+        let src_db = KaguyaDb::open(&src_db_path).unwrap();
+        let src_store = EventStore::new(src_db.clone(), src_id.default_session_id, 10);
+        let src_rag = RagStore::from_db(src_db);
+        assert_eq!(
+            src_store.transcript_replay(0).await.unwrap().entries.len(),
+            2
+        );
+        assert!(src_rag.get_memory("mem-fork-1").await.is_some());
+
+        drop(src_rag);
+        drop(src_store);
         fs::remove_dir_all(root).unwrap();
     }
 }

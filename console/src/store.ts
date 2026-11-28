@@ -262,6 +262,15 @@ export function selectTranscript(events: WsEvent[]): TranscriptEntry[] {
           entry.complete_at = ev.ts;
           entry.interrupted = m.data.interrupted;
           entry.outcome = m.data.interrupted ? "interrupted" : "completed";
+          if (typeof m.data.content === "string" && m.data.content.trim().length > 0) {
+            const currentText = entry.sentences.map((s) => s.text).join(" ").trim();
+            if (currentText !== m.data.content.trim()) {
+              entry.sentences = [{ text: m.data.content, ts: ev.ts }];
+            }
+          }
+          if (Array.isArray(m.data.emotions) && m.data.emotions.length > 0) {
+            entry.emotion = m.data.emotions[m.data.emotions.length - 1];
+          }
         }
         break;
       }

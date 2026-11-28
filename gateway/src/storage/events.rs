@@ -131,6 +131,33 @@ pub struct TranscriptReplay {
     pub terminal_generation_ids: HashSet<String>,
 }
 
+/// Parameters to finalize a superseded in-flight generation atomically when
+/// starting its replacement generation.
+#[derive(Debug, Clone, Copy)]
+pub struct PreemptGeneration<'a> {
+    pub generation_id: &'a str,
+    pub content: Option<&'a str>,
+    pub unspoken_text: Option<&'a str>,
+    pub interrupt_reason: Option<&'a str>,
+    pub emotions: &'a [String],
+    pub retrieved_memory_ids: &'a [String],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinalizedGeneration {
+    pub seq: u64,
+    pub generation_id: String,
+    pub content: Option<String>,
+    pub emotions: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BegunGeneration {
+    pub generation: RecordedEvent,
+    pub history: Vec<proto::ChatMessage>,
+    pub preempted: Option<FinalizedGeneration>,
+}
+
 /// Persistent session-scoped store over `kaguya.db`.
 #[derive(Clone)]
 pub struct EventStore {
@@ -268,35 +295,61 @@ impl EventStore {
             !trigger_ids.is_empty(),
             "a generation requires at least one trigger record"
         );
-        let id = ids::generation_id();
-        let now = now_ms();
-        let payload = serde_json::to_string(&GenerationPayload {
-            unspoken_text: None,
-            interrupt_reason: None,
-            emotions: vec![],
-            retrieved_memory_ids: retrieved_memory_ids.to_vec(),
-        })?;
-
         let conn = self.db.connection();
         let mut guard = conn.lock().await;
         let tx = guard.transaction()?;
-        tx.execute(
-            "INSERT INTO event_records (
-                id, session_id, kind, parent_id, client_msg_id, content,
-                outcome, payload_json, created_at_ms, completed_at_ms
-             ) VALUES (?1, ?2, 'generation', NULL, NULL, NULL, NULL, ?3, ?4, NULL)",
-            params![id, self.session_id, payload, now],
-        )?;
-        let seq = tx.last_insert_rowid() as u64;
-        for (ordinal, trigger_id) in trigger_ids.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO generation_triggers (generation_id, trigger_id, ordinal)
-                 VALUES (?1, ?2, ?3)",
-                params![id, trigger_id, ordinal as i64],
-            )?;
-        }
+        let rec = insert_generation_tx(&tx, &self.session_id, trigger_ids, retrieved_memory_ids)?;
         tx.commit()?;
-        Ok(RecordedEvent { seq, id })
+        Ok(rec)
+    }
+
+    /// Atomically preempt any prior active generation (`outcome = 'interrupted'`),
+    /// project the resulting prompt history window, and insert the new `generation`
+    /// plus its triggers inside one SQLite transaction.
+    pub async fn begin_generation_with_history(
+        &self,
+        trigger_ids: &[String],
+        retrieved_memory_ids: &[String],
+        before_seq: Option<u64>,
+        preempt: Option<PreemptGeneration<'_>>,
+    ) -> Result<BegunGeneration> {
+        anyhow::ensure!(
+            !trigger_ids.is_empty(),
+            "a generation requires at least one trigger record"
+        );
+        let conn = self.db.connection();
+        let mut guard = conn.lock().await;
+        let tx = guard.transaction()?;
+        let preempted = match preempt {
+            Some(prev) => finalize_generation_tx(
+                &tx,
+                &self.session_id,
+                prev.generation_id,
+                prev.content,
+                OUTCOME_INTERRUPTED,
+                prev.unspoken_text,
+                prev.interrupt_reason,
+                prev.emotions,
+                prev.retrieved_memory_ids,
+            )?
+            .map(|seq| FinalizedGeneration {
+                seq,
+                generation_id: prev.generation_id.to_string(),
+                content: prev.content.map(str::to_string),
+                emotions: prev.emotions.to_vec(),
+            }),
+            None => None,
+        };
+        let history =
+            query_recent_for_prompt(&tx, &self.session_id, self.max_recent_messages, before_seq)?;
+        let generation =
+            insert_generation_tx(&tx, &self.session_id, trigger_ids, retrieved_memory_ids)?;
+        tx.commit()?;
+        Ok(BegunGeneration {
+            generation,
+            history,
+            preempted,
+        })
     }
 
     /// Finalize an in-flight `generation` record. Returns its `seq` when updated.
@@ -310,38 +363,19 @@ impl EventStore {
         emotions: &[String],
         retrieved_memory_ids: &[String],
     ) -> Result<Option<u64>> {
-        let now = now_ms();
-        let payload = serde_json::to_string(&GenerationPayload {
-            unspoken_text: unspoken_text.filter(|s| !s.is_empty()).map(str::to_string),
-            interrupt_reason: interrupt_reason.map(str::to_string),
-            emotions: emotions.to_vec(),
-            retrieved_memory_ids: retrieved_memory_ids.to_vec(),
-        })?;
-
         let conn = self.db.connection();
         let guard = conn.lock().await;
-        let updated = guard.execute(
-            "UPDATE event_records
-             SET content = ?1, outcome = ?2, payload_json = ?3, completed_at_ms = ?4
-             WHERE id = ?5 AND session_id = ?6 AND kind = 'generation' AND outcome IS NULL",
-            params![
-                content,
-                outcome,
-                payload,
-                now,
-                generation_id,
-                self.session_id
-            ],
-        )?;
-        if updated == 0 {
-            return Ok(None);
-        }
-        let seq: i64 = guard.query_row(
-            "SELECT seq FROM event_records WHERE id = ?1",
-            params![generation_id],
-            |row| row.get(0),
-        )?;
-        Ok(Some(seq as u64))
+        finalize_generation_tx(
+            &guard,
+            &self.session_id,
+            generation_id,
+            content,
+            outcome,
+            unspoken_text,
+            interrupt_reason,
+            emotions,
+            retrieved_memory_ids,
+        )
     }
 
     /// Record a Talker `ToolRequest` (`req_...`). If `rejected_error` is `Some`,
@@ -680,141 +714,12 @@ impl EventStore {
     ) -> Result<Vec<proto::ChatMessage>> {
         let conn = self.db.connection();
         let guard = conn.lock().await;
-        let before_i64 = before_seq.map(|s| s as i64);
-
-        let compaction: Option<(String, String)> = guard
-            .query_row(
-                "SELECT content, payload_json
-                 FROM event_records
-                 WHERE session_id = ?1
-                   AND kind = 'compaction_summary'
-                   AND deleted_at_ms IS NULL
-                   AND content IS NOT NULL
-                   AND (?2 IS NULL OR seq < ?2)
-                 ORDER BY seq DESC
-                 LIMIT 1",
-                params![self.session_id, before_i64],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-
-        let mut through_seq: u64 = 0;
-        let mut result = Vec::new();
-        if let Some((summary_text, payload_json)) = compaction {
-            if let Ok(payload) = serde_json::from_str::<CompactionSummaryPayload>(&payload_json) {
-                through_seq = payload.through_seq;
-            }
-            if !summary_text.is_empty() {
-                result.push(proto::ChatMessage {
-                    role: proto::Role::System as i32,
-                    content: summary_text,
-                    name: String::new(),
-                });
-            }
-        }
-
-        if self.max_recent_messages == 0 {
-            return Ok(result);
-        }
-
-        let mut stmt = guard.prepare(
-            "SELECT kind, parent_id, content, outcome, payload_json
-             FROM event_records
-             WHERE session_id = ?1
-               AND deleted_at_ms IS NULL
-               AND seq > ?2
-               AND (?3 IS NULL OR seq < ?3)
-               AND (
-                    kind IN ('user_input', 'tool_result', 'reasoner_result', 'reasoner_failure')
-                    OR (kind = 'generation'
-                        AND outcome IN ('completed', 'interrupted')
-                        AND content IS NOT NULL
-                        AND content != '')
-               )
-             ORDER BY seq DESC
-             LIMIT ?4",
-        )?;
-
-        struct RawRow {
-            kind: String,
-            parent_id: Option<String>,
-            content: Option<String>,
-            outcome: Option<String>,
-            payload_json: String,
-        }
-
-        let mut rows: Vec<RawRow> = stmt
-            .query_map(
-                params![
-                    self.session_id,
-                    through_seq as i64,
-                    before_i64,
-                    self.max_recent_messages as i64
-                ],
-                |row| {
-                    Ok(RawRow {
-                        kind: row.get(0)?,
-                        parent_id: row.get(1)?,
-                        content: row.get(2)?,
-                        outcome: row.get(3)?,
-                        payload_json: row.get(4)?,
-                    })
-                },
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
-        rows.reverse();
-        for row in rows {
-            let text = row.content.unwrap_or_default();
-            match row.kind.as_str() {
-                "user_input" => result.push(proto::ChatMessage {
-                    role: proto::Role::User as i32,
-                    content: text,
-                    name: String::new(),
-                }),
-                "generation" => {
-                    let content = if row.outcome.as_deref() == Some(OUTCOME_INTERRUPTED) {
-                        format!("{text} [interrupted]")
-                    } else {
-                        text
-                    };
-                    result.push(proto::ChatMessage {
-                        role: proto::Role::Assistant as i32,
-                        content,
-                        name: String::new(),
-                    });
-                }
-                "tool_result" => {
-                    let name = serde_json::from_str::<ToolResultPayload>(&row.payload_json)
-                        .map(|payload| payload.tool_name)
-                        .unwrap_or_else(|_| row.parent_id.unwrap_or_default());
-                    result.push(proto::ChatMessage {
-                        role: proto::Role::Tool as i32,
-                        content: text,
-                        name,
-                    });
-                }
-                "reasoner_result" => {
-                    result.push(proto::ChatMessage {
-                        role: proto::Role::Tool as i32,
-                        content: text,
-                        name: row.parent_id.unwrap_or_default(),
-                    });
-                }
-                "reasoner_failure" => {
-                    let code = serde_json::from_str::<ReasonerFailurePayload>(&row.payload_json)
-                        .map(|payload| payload.code)
-                        .unwrap_or(-1);
-                    result.push(proto::ChatMessage {
-                        role: proto::Role::Tool as i32,
-                        content: format!("Task failed ({code}): {text}"),
-                        name: row.parent_id.unwrap_or_default(),
-                    });
-                }
-                _ => {}
-            }
-        }
-        Ok(result)
+        query_recent_for_prompt(
+            &guard,
+            &self.session_id,
+            self.max_recent_messages,
+            before_seq,
+        )
     }
 
     /// Soft-delete one `event_records` row (`deleted_at_ms = now`) and delete any
@@ -866,20 +771,6 @@ impl EventStore {
             )?
             .max(0) as u64;
 
-        let mut term_stmt = guard.prepare(
-            "SELECT id
-             FROM event_records
-             WHERE session_id = ?1
-               AND kind = 'generation'
-               AND seq <= ?2
-               AND outcome IS NOT NULL",
-        )?;
-        let terminal_generation_ids: HashSet<String> = term_stmt
-            .query_map(params![self.session_id, up_to_seq as i64], |row| {
-                row.get::<_, String>(0)
-            })?
-            .collect::<rusqlite::Result<HashSet<_>>>()?;
-
         let mut trig_stmt = guard.prepare(
             "SELECT er.id, er.kind
              FROM generation_triggers gt
@@ -902,6 +793,7 @@ impl EventStore {
         let mut rows =
             row_stmt.query(params![self.session_id, since_seq as i64, up_to_seq as i64])?;
         let mut entries = Vec::new();
+        let mut terminal_generation_ids = HashSet::new();
         while let Some(row) = rows.next()? {
             let seq = row.get::<_, i64>(0)? as u64;
             let id: String = row.get(1)?;
@@ -926,6 +818,9 @@ impl EventStore {
                     });
                 }
                 "generation" => {
+                    if outcome.is_some() {
+                        terminal_generation_ids.insert(id.clone());
+                    }
                     let emotions = serde_json::from_str::<GenerationPayload>(&payload_json)
                         .map(|payload| payload.emotions)
                         .unwrap_or_default();
@@ -951,6 +846,217 @@ impl EventStore {
             terminal_generation_ids,
         })
     }
+}
+
+fn insert_generation_tx(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    trigger_ids: &[String],
+    retrieved_memory_ids: &[String],
+) -> Result<RecordedEvent> {
+    let id = ids::generation_id();
+    let now = now_ms();
+    let payload = serde_json::to_string(&GenerationPayload {
+        unspoken_text: None,
+        interrupt_reason: None,
+        emotions: vec![],
+        retrieved_memory_ids: retrieved_memory_ids.to_vec(),
+    })?;
+    conn.execute(
+        "INSERT INTO event_records (
+            id, session_id, kind, parent_id, client_msg_id, content,
+            outcome, payload_json, created_at_ms, completed_at_ms
+         ) VALUES (?1, ?2, 'generation', NULL, NULL, NULL, NULL, ?3, ?4, NULL)",
+        params![id, session_id, payload, now],
+    )?;
+    let seq = conn.last_insert_rowid() as u64;
+    for (ordinal, trigger_id) in trigger_ids.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO generation_triggers (generation_id, trigger_id, ordinal)
+             VALUES (?1, ?2, ?3)",
+            params![id, trigger_id, ordinal as i64],
+        )?;
+    }
+    Ok(RecordedEvent { seq, id })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_generation_tx(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    generation_id: &str,
+    content: Option<&str>,
+    outcome: &str,
+    unspoken_text: Option<&str>,
+    interrupt_reason: Option<&str>,
+    emotions: &[String],
+    retrieved_memory_ids: &[String],
+) -> Result<Option<u64>> {
+    let now = now_ms();
+    let payload = serde_json::to_string(&GenerationPayload {
+        unspoken_text: unspoken_text.filter(|s| !s.is_empty()).map(str::to_string),
+        interrupt_reason: interrupt_reason.map(str::to_string),
+        emotions: emotions.to_vec(),
+        retrieved_memory_ids: retrieved_memory_ids.to_vec(),
+    })?;
+    let updated = conn.execute(
+        "UPDATE event_records
+         SET content = ?1, outcome = ?2, payload_json = ?3, completed_at_ms = ?4
+         WHERE id = ?5 AND session_id = ?6 AND kind = 'generation' AND outcome IS NULL",
+        params![content, outcome, payload, now, generation_id, session_id],
+    )?;
+    if updated == 0 {
+        return Ok(None);
+    }
+    let seq: i64 = conn.query_row(
+        "SELECT seq FROM event_records WHERE id = ?1",
+        params![generation_id],
+        |row| row.get(0),
+    )?;
+    Ok(Some(seq as u64))
+}
+
+fn query_recent_for_prompt(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    max_recent_messages: usize,
+    before_seq: Option<u64>,
+) -> Result<Vec<proto::ChatMessage>> {
+    let before_i64 = before_seq.map(|s| s as i64);
+
+    let compaction: Option<(String, String)> = conn
+        .query_row(
+            "SELECT content, payload_json
+             FROM event_records
+             WHERE session_id = ?1
+               AND kind = 'compaction_summary'
+               AND deleted_at_ms IS NULL
+               AND content IS NOT NULL
+               AND (?2 IS NULL OR seq < ?2)
+             ORDER BY seq DESC
+             LIMIT 1",
+            params![session_id, before_i64],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+
+    let mut through_seq: u64 = 0;
+    let mut result = Vec::new();
+    if let Some((summary_text, payload_json)) = compaction {
+        if let Ok(payload) = serde_json::from_str::<CompactionSummaryPayload>(&payload_json) {
+            through_seq = payload.through_seq;
+        }
+        if !summary_text.is_empty() {
+            result.push(proto::ChatMessage {
+                role: proto::Role::System as i32,
+                content: summary_text,
+                name: String::new(),
+            });
+        }
+    }
+
+    if max_recent_messages == 0 {
+        return Ok(result);
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT kind, parent_id, content, outcome, payload_json
+         FROM event_records
+         WHERE session_id = ?1
+           AND deleted_at_ms IS NULL
+           AND seq > ?2
+           AND (?3 IS NULL OR seq < ?3)
+           AND (
+                kind IN ('user_input', 'tool_result', 'reasoner_result', 'reasoner_failure')
+                OR (kind = 'generation'
+                    AND outcome IN ('completed', 'interrupted')
+                    AND content IS NOT NULL
+                    AND content != '')
+           )
+         ORDER BY seq DESC
+         LIMIT ?4",
+    )?;
+
+    struct RawRow {
+        kind: String,
+        parent_id: Option<String>,
+        content: Option<String>,
+        outcome: Option<String>,
+        payload_json: String,
+    }
+
+    let mut rows: Vec<RawRow> = stmt
+        .query_map(
+            params![
+                session_id,
+                through_seq as i64,
+                before_i64,
+                max_recent_messages as i64
+            ],
+            |row| {
+                Ok(RawRow {
+                    kind: row.get(0)?,
+                    parent_id: row.get(1)?,
+                    content: row.get(2)?,
+                    outcome: row.get(3)?,
+                    payload_json: row.get(4)?,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    rows.reverse();
+    for row in rows {
+        let text = row.content.unwrap_or_default();
+        match row.kind.as_str() {
+            "user_input" => result.push(proto::ChatMessage {
+                role: proto::Role::User as i32,
+                content: text,
+                name: String::new(),
+            }),
+            "generation" => {
+                let content = if row.outcome.as_deref() == Some(OUTCOME_INTERRUPTED) {
+                    format!("{text} [interrupted]")
+                } else {
+                    text
+                };
+                result.push(proto::ChatMessage {
+                    role: proto::Role::Assistant as i32,
+                    content,
+                    name: String::new(),
+                });
+            }
+            "tool_result" => {
+                let name = serde_json::from_str::<ToolResultPayload>(&row.payload_json)
+                    .map(|payload| payload.tool_name)
+                    .unwrap_or_else(|_| row.parent_id.unwrap_or_default());
+                result.push(proto::ChatMessage {
+                    role: proto::Role::Tool as i32,
+                    content: text,
+                    name,
+                });
+            }
+            "reasoner_result" => {
+                result.push(proto::ChatMessage {
+                    role: proto::Role::Tool as i32,
+                    content: text,
+                    name: row.parent_id.unwrap_or_default(),
+                });
+            }
+            "reasoner_failure" => {
+                let code = serde_json::from_str::<ReasonerFailurePayload>(&row.payload_json)
+                    .map(|payload| payload.code)
+                    .unwrap_or(-1);
+                result.push(proto::ChatMessage {
+                    role: proto::Role::Tool as i32,
+                    content: format!("Task failed ({code}): {text}"),
+                    name: row.parent_id.unwrap_or_default(),
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(result)
 }
 
 fn load_trigger_refs(

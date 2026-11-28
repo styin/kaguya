@@ -5,7 +5,7 @@
 //! `/ws?since_seq=<u64>` reconnect/replay.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use tokio::sync::{broadcast, mpsc, Notify, RwLock};
@@ -57,6 +57,9 @@ enum StubMode {
     Normal {
         reply: &'static str,
     },
+    HoldOpen {
+        reply: &'static str,
+    },
     InterruptOnBargeIn {
         spoken: &'static str,
         unspoken: &'static str,
@@ -67,6 +70,8 @@ struct TestTalkerServer {
     mode: StubMode,
     converse_calls: Arc<AtomicUsize>,
     barge_in_seen: Arc<Notify>,
+    release_complete: Arc<Notify>,
+    starts: Arc<StdMutex<Vec<proto::GenerationStart>>>,
 }
 
 #[tonic::async_trait]
@@ -77,7 +82,7 @@ impl TalkerService for TestTalkerServer {
         &self,
         req: tonic::Request<tonic::Streaming<proto::TalkerInput>>,
     ) -> Result<tonic::Response<Self::ConverseStream>, tonic::Status> {
-        self.converse_calls.fetch_add(1, Ordering::SeqCst);
+        let call_index = self.converse_calls.fetch_add(1, Ordering::SeqCst);
         let mut input = req.into_inner();
         let first = input
             .message()
@@ -86,9 +91,11 @@ impl TalkerService for TestTalkerServer {
         let Some(proto::talker_input::Payload::Start(start)) = first.payload else {
             return Err(tonic::Status::invalid_argument("start must be first"));
         };
-        let generation_id = start.generation_id;
+        let generation_id = start.generation_id.clone();
+        self.starts.lock().unwrap().push(start);
         let mode = self.mode.clone();
         let barge_in_seen = Arc::clone(&self.barge_in_seen);
+        let release_complete = Arc::clone(&self.release_complete);
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(async move {
             let _ = tx
@@ -102,7 +109,8 @@ impl TalkerService for TestTalkerServer {
                 .await;
 
             match mode {
-                StubMode::Normal { reply } => {
+                StubMode::Normal { reply } | StubMode::HoldOpen { reply } => {
+                    let hold = matches!(mode, StubMode::HoldOpen { .. }) && call_index == 0;
                     let _ = tx
                         .send(Ok(proto::TalkerOutput {
                             seq: 2,
@@ -123,6 +131,9 @@ impl TalkerService for TestTalkerServer {
                             )),
                         }))
                         .await;
+                    if hold {
+                        release_complete.notified().await;
+                    }
                     let _ = tx
                         .send(Ok(proto::TalkerOutput {
                             seq: 4,
@@ -203,9 +214,12 @@ struct PipelineHarness {
     control_tx: mpsc::Sender<ControlSignal>,
     p1_tx: mpsc::Sender<InputEvent>,
     p2_tx: mpsc::Sender<InputEvent>,
+    p3_tx: mpsc::Sender<InputEvent>,
     metadata_rx: broadcast::Receiver<MetadataEvent>,
     _talker: TalkerClient,
     converse_calls: Arc<AtomicUsize>,
+    release_complete: Arc<Notify>,
+    starts: Arc<StdMutex<Vec<proto::GenerationStart>>>,
     _talker_stop: CancellationToken,
     pipeline_handle: tokio::task::JoinHandle<()>,
 }
@@ -225,6 +239,8 @@ impl PipelineHarness {
         reasoner_conn.set_readiness(Readiness::Stopped);
 
         let converse_calls = Arc::new(AtomicUsize::new(0));
+        let release_complete = Arc::new(Notify::new());
+        let starts = Arc::new(StdMutex::new(Vec::new()));
         let talker_stop = CancellationToken::new();
         let talker_endpoint = if let Some(mode) = talker_mode {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -233,6 +249,8 @@ impl PipelineHarness {
                 mode,
                 converse_calls: Arc::clone(&converse_calls),
                 barge_in_seen: Arc::new(Notify::new()),
+                release_complete: Arc::clone(&release_complete),
+                starts: Arc::clone(&starts),
             };
             let stop = talker_stop.clone();
             tokio::spawn(async move {
@@ -298,6 +316,7 @@ impl PipelineHarness {
         let p1_tx = input_tx.p1.clone();
         let p2_tx = input_tx.p2.clone();
         let p3_tx = input_tx.p3.clone();
+        let p3_for_pipeline = p3_tx.clone();
 
         let es = Arc::clone(&event_store);
         let t = talker.clone();
@@ -313,7 +332,7 @@ impl PipelineHarness {
                 persona: &persona,
                 shared_persona: &shared_persona,
                 talker_output_tx,
-                p3_tx,
+                p3_tx: p3_for_pipeline,
             };
             pipeline::run(
                 &components,
@@ -335,9 +354,12 @@ impl PipelineHarness {
             control_tx,
             p1_tx,
             p2_tx,
+            p3_tx,
             metadata_rx,
             _talker: talker,
             converse_calls,
+            release_complete,
+            starts,
             _talker_stop: talker_stop,
             pipeline_handle,
         }
@@ -828,6 +850,230 @@ async fn trigger_attribution_memory_sources_soft_delete_and_compaction_invariant
     harness.shutdown().await;
 }
 
+#[tokio::test]
+async fn complete_generation_write_failure_does_not_fabricate_ws_complete_or_persist_rag() {
+    let mut harness = PipelineHarness::start(Some(StubMode::HoldOpen {
+        reply: "I noted that you prefer Rust.",
+    }))
+    .await;
+
+    harness
+        .p1_tx
+        .send(InputEvent::TextCommand {
+            text: "I prefer Rust for systems work".into(),
+            client_msg_id: Some("complete-fail-1".into()),
+        })
+        .await
+        .unwrap();
+
+    let gen1_id = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(3), harness.metadata_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if ev.event_type == "sentence" {
+            break ev.data["generation_id"].as_str().unwrap().to_string();
+        }
+    };
+
+    {
+        let conn = harness.db.connection();
+        let guard = conn.lock().await;
+        guard
+            .execute_batch(
+                "CREATE TRIGGER fail_gen_complete BEFORE UPDATE ON event_records
+                 WHEN OLD.kind = 'generation'
+                 BEGIN SELECT RAISE(ABORT, 'simulated complete_generation failure'); END;",
+            )
+            .unwrap();
+    }
+
+    harness.release_complete.notify_one();
+
+    let fabricated = tokio::time::timeout(Duration::from_millis(250), async {
+        loop {
+            let ev = harness.metadata_rx.recv().await.unwrap();
+            if ev.event_type == "response_complete" {
+                return ev;
+            }
+        }
+    })
+    .await;
+    assert!(
+        fabricated.is_err(),
+        "failed complete_generation must not fabricate WS response_complete"
+    );
+
+    {
+        let conn = harness.db.connection();
+        let guard = conn.lock().await;
+        let (outcome, content): (Option<String>, Option<String>) = guard
+            .query_row(
+                "SELECT outcome, content FROM event_records WHERE id = ?1",
+                rusqlite::params![gen1_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(outcome.is_none());
+        assert!(content.is_none());
+        let mem_count: i64 = guard
+            .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mem_count, 0);
+        guard
+            .execute_batch("DROP TRIGGER fail_gen_complete;")
+            .unwrap();
+    }
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn p3_begin_generation_write_failure_leaves_active_generation_untouched() {
+    let mut harness = PipelineHarness::start(Some(StubMode::HoldOpen {
+        reply: "Still streaming generation one.",
+    }))
+    .await;
+
+    harness
+        .p1_tx
+        .send(InputEvent::TextCommand {
+            text: "start active gen".into(),
+            client_msg_id: Some("p3-fail-begin-1".into()),
+        })
+        .await
+        .unwrap();
+
+    let gen1_id = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(3), harness.metadata_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if ev.event_type == "sentence" {
+            break ev.data["generation_id"].as_str().unwrap().to_string();
+        }
+    };
+
+    let (req, _) = harness
+        .event_store
+        .record_tool_request(&gen1_id, "read_file", r#"{"path":"a.txt"}"#, None)
+        .await
+        .unwrap();
+    {
+        let conn = harness.db.connection();
+        let guard = conn.lock().await;
+        guard
+            .execute_batch(
+                "CREATE TRIGGER fail_p3_begin BEFORE INSERT ON event_records
+                 WHEN NEW.kind = 'generation'
+                 BEGIN SELECT RAISE(ABORT, 'simulated begin_generation failure'); END;",
+            )
+            .unwrap();
+    }
+
+    harness
+        .p3_tx
+        .send(InputEvent::ToolResult {
+            request_id: req.id,
+            tool_name: "read_file".into(),
+            content: "hello".into(),
+        })
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    {
+        let conn = harness.db.connection();
+        let guard = conn.lock().await;
+        guard.execute_batch("DROP TRIGGER fail_p3_begin;").unwrap();
+    }
+    harness.release_complete.notify_one();
+
+    let completed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let ev = harness.metadata_rx.recv().await.unwrap();
+            if ev.event_type == "response_complete" && ev.data["generation_id"] == gen1_id {
+                return ev;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(completed.data["interrupted"], false);
+    assert_eq!(completed.data["content"], "Still streaming generation one.");
+
+    let conn = harness.db.connection();
+    let outcome: Option<String> = {
+        let guard = conn.lock().await;
+        guard
+            .query_row(
+                "SELECT outcome FROM event_records WHERE id = ?1",
+                rusqlite::params![gen1_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(outcome.as_deref(), Some(OUTCOME_COMPLETED));
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn preempting_active_generation_includes_interrupted_spoken_text_in_next_prompt() {
+    let mut harness = PipelineHarness::start(Some(StubMode::HoldOpen {
+        reply: "Kyoto was the imperial capital for a millennium.",
+    }))
+    .await;
+
+    harness
+        .p1_tx
+        .send(InputEvent::TextCommand {
+            text: "Tell me about Kyoto".into(),
+            client_msg_id: Some("preempt-1".into()),
+        })
+        .await
+        .unwrap();
+
+    let gen1_id = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(3), harness.metadata_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if ev.event_type == "sentence" {
+            break ev.data["generation_id"].as_str().unwrap().to_string();
+        }
+    };
+
+    harness
+        .p1_tx
+        .send(InputEvent::TextCommand {
+            text: "Tell me about Tokyo instead".into(),
+            client_msg_id: Some("preempt-2".into()),
+        })
+        .await
+        .unwrap();
+
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(3), harness.metadata_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if ev.event_type == "response_complete" && ev.data["generation_id"] != gen1_id {
+            break;
+        }
+    }
+
+    let starts = harness.starts.lock().unwrap().clone();
+    assert_eq!(starts.len(), 2);
+    let gen2_history = &starts[1].prompt_context.as_ref().unwrap().history;
+    assert!(gen2_history.iter().any(|m| {
+        m.role == proto::Role::Assistant as i32
+            && m.content == "Kyoto was the imperial capital for a millennium. [interrupted]"
+    }));
+
+    harness.shutdown().await;
+}
+
 #[cfg(feature = "dev-console")]
 mod ws_replay {
     use super::*;
@@ -984,7 +1230,13 @@ mod ws_replay {
             .await
             .unwrap()
             .unwrap();
-        output.send_response_complete(completed_g2_seq, &g2.id, false);
+        output.send_response_complete(
+            completed_g2_seq,
+            &g2.id,
+            false,
+            Some("live in-flight sentence"),
+            &[],
+        );
         output.send_user_input_echo(u1.seq, &u1.id, "hello", UserInputChannel::Typed);
 
         let f1 = ws1.next_json().await;
@@ -993,6 +1245,7 @@ mod ws_replay {
         let f2 = ws1.next_json().await;
         assert_eq!(f2["event_type"], "response_complete");
         assert_eq!(f2["data"]["seq"], completed_g2_seq);
+        assert_eq!(f2["data"]["content"], "live in-flight sentence");
         let f3 = ws1.next_json().await;
         assert_eq!(f3["event_type"], "user_input");
         assert_eq!(f3["data"]["input_id"], u1.id);
@@ -1012,6 +1265,163 @@ mod ws_replay {
         assert_eq!(ws3.next_json().await["event_type"], "session_init");
         let replay3 = ws3.next_json().await;
         assert!(replay3["data"]["entries"].as_array().unwrap().is_empty());
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_since_seq_live_replay_race_delivers_completion_for_excluded_generation() {
+        let db = KaguyaDb::open_in_memory().unwrap();
+        let scope = test_scope();
+        let event_store = Arc::new(EventStore::new(
+            db.clone(),
+            scope.session_id().to_string(),
+            10,
+        ));
+        let u1 = event_store
+            .record_user_input(
+                "question",
+                UserInputChannel::Typed,
+                None,
+                None,
+                Some("c-race"),
+            )
+            .await
+            .unwrap();
+        let g1 = event_store
+            .begin_generation(&[u1.id.clone()], &[])
+            .await
+            .unwrap();
+
+        let (control_tx, _) = mpsc::channel(4);
+        let (p1_tx, _) = mpsc::channel(4);
+        let (metadata_tx, _) = broadcast::channel(32);
+        let output = OutputManager::new(metadata_tx.clone());
+        let lifecycle = LifecycleSupervisor::new();
+        let state = Arc::new(EndpointState {
+            control_tx,
+            p1_tx,
+            metadata_tx,
+            active_client: std::sync::Mutex::new(None),
+            listener_audio: ListenerAudioSink::new(),
+            event_store: Arc::clone(&event_store),
+            runtime_status: RuntimeStatusState { lifecycle, scope },
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, endpoint::router(state))
+                .await
+                .unwrap();
+        });
+
+        let conn = db.connection();
+        let guard = conn.lock().await;
+        let mut ws = RawWsClient::connect(addr, &format!("/ws?since_seq={}", g1.seq)).await;
+        assert_eq!(ws.next_json().await["event_type"], "session_init");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        guard
+            .execute(
+                "UPDATE event_records SET content = 'Final answer.', outcome = 'completed', completed_at_ms = 2000 WHERE id = ?1",
+                rusqlite::params![g1.id],
+            )
+            .unwrap();
+        output.send_sentence(&g1.id, "Final answer.");
+        output.send_response_complete(g1.seq, &g1.id, false, Some("Final answer."), &[]);
+        drop(guard);
+
+        let replay = ws.next_json().await;
+        assert_eq!(replay["event_type"], "transcript_replay");
+        assert!(replay["data"]["entries"].as_array().unwrap().is_empty());
+
+        let f1 = tokio::time::timeout(Duration::from_secs(2), ws.next_json())
+            .await
+            .unwrap();
+        assert_eq!(f1["event_type"], "sentence");
+        assert_eq!(f1["data"]["generation_id"], g1.id);
+        let f2 = tokio::time::timeout(Duration::from_secs(2), ws.next_json())
+            .await
+            .unwrap();
+        assert_eq!(f2["event_type"], "response_complete");
+        assert_eq!(f2["data"]["generation_id"], g1.id);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_connect_mid_generation_receives_full_content_and_emotions_on_complete() {
+        let db = KaguyaDb::open_in_memory().unwrap();
+        let scope = test_scope();
+        let event_store = Arc::new(EventStore::new(
+            db.clone(),
+            scope.session_id().to_string(),
+            10,
+        ));
+        let u1 = event_store
+            .record_user_input("hi", UserInputChannel::Typed, None, None, Some("c-mid"))
+            .await
+            .unwrap();
+        let g1 = event_store
+            .begin_generation(&[u1.id.clone()], &[])
+            .await
+            .unwrap();
+
+        let (control_tx, _) = mpsc::channel(4);
+        let (p1_tx, _) = mpsc::channel(4);
+        let (metadata_tx, _) = broadcast::channel(32);
+        let output = OutputManager::new(metadata_tx.clone());
+        let lifecycle = LifecycleSupervisor::new();
+        let state = Arc::new(EndpointState {
+            control_tx,
+            p1_tx,
+            metadata_tx,
+            active_client: std::sync::Mutex::new(None),
+            listener_audio: ListenerAudioSink::new(),
+            event_store: Arc::clone(&event_store),
+            runtime_status: RuntimeStatusState { lifecycle, scope },
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, endpoint::router(state))
+                .await
+                .unwrap();
+        });
+
+        // Sentence 1 and emotion happened before this WS client subscribed.
+        output.send_sentence(&g1.id, "First sentence before connect.");
+        output.send_emotion(&g1.id, "joy");
+
+        let mut ws = RawWsClient::connect(addr, "/ws").await;
+        assert_eq!(ws.next_json().await["event_type"], "session_init");
+        let replay = ws.next_json().await;
+        assert_eq!(replay["event_type"], "transcript_replay");
+
+        let full = "First sentence before connect. Second sentence after connect.";
+        let emotions = vec!["joy".to_string()];
+        let seq = event_store
+            .complete_generation(
+                &g1.id,
+                Some(full),
+                OUTCOME_COMPLETED,
+                None,
+                None,
+                &emotions,
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        output.send_sentence(&g1.id, "Second sentence after connect.");
+        output.send_response_complete(seq, &g1.id, false, Some(full), &emotions);
+
+        let f1 = ws.next_json().await;
+        assert_eq!(f1["event_type"], "sentence");
+        let f2 = ws.next_json().await;
+        assert_eq!(f2["event_type"], "response_complete");
+        assert_eq!(f2["data"]["content"], full);
+        assert_eq!(f2["data"]["emotions"], serde_json::json!(["joy"]));
 
         server_task.abort();
     }

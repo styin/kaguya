@@ -76,6 +76,8 @@ or omitted for a full session snapshot; reconnects send Console's tracked
 cursor, backing up to `G - 1` when a generation `G` is still in flight). Each
 connection opens with `session_init` followed by `transcript_replay`, and then
 streams live events while deduplicating anything already covered by the snapshot.
+If `session_init` reports a different `instance_id:session_id` on a cursor-resumed
+socket (`since_seq > 0`), Console resets its local state and reopens from `since_seq=0`.
 
 ## 4. WebSocket Protocol
 
@@ -104,7 +106,7 @@ JSON metadata has an `event_type` discriminator and a nested `data` object.
 | `response_started` | `{ "seq": 13, "generation_id": "...", "triggered_by": [{ "id": "...", "kind": "..." }] }` |
 | `sentence` | `{ "generation_id": "...", "text": "..." }` |
 | `emotion` | `{ "generation_id": "...", "emotion": "joy" }` |
-| `response_complete` | `{ "seq": 13, "generation_id": "...", "interrupted": false }` |
+| `response_complete` | `{ "seq": 13, "generation_id": "...", "interrupted": false, "content": "...", "emotions": ["joy"] }` |
 | `user_input` | `{ "seq": 12, "input_id": "...", "text": "...", "channel": "voice" \| "typed" }` |
 
 `user_input` echoes both voice transcripts and typed commands strictly from

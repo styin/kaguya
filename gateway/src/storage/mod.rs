@@ -124,12 +124,8 @@ impl KaguyaDb {
 }
 
 fn init_schema(conn: &Connection, is_memory: bool) -> Result<()> {
-    if !is_memory {
-        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
-    }
     conn.execute_batch(
-        "PRAGMA synchronous = NORMAL;
-         PRAGMA foreign_keys = ON;
+        "PRAGMA foreign_keys = ON;
          PRAGMA busy_timeout = 5000;",
     )?;
     let user_version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -138,6 +134,10 @@ fn init_schema(conn: &Connection, is_memory: bool) -> Result<()> {
             "unsupported kaguya.db schema version {user_version} (max supported: {CURRENT_SCHEMA_VERSION})"
         );
     }
+    if !is_memory {
+        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+    }
+    conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
     conn.execute_batch(SCHEMA_SQL)?;
     if user_version < CURRENT_SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION};"))?;
@@ -200,12 +200,23 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kaguya-db-ver-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let db_path = dir.join("kaguya.db");
-        let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch("PRAGMA user_version = 99;").unwrap();
-        drop(conn);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = DELETE;
+                 CREATE TABLE future_table (x INTEGER);
+                 PRAGMA user_version = 99;",
+            )
+            .unwrap();
+        }
+        let bytes_before = std::fs::read(&db_path).unwrap();
+        assert_eq!(&bytes_before[18..20], &[1, 1]);
 
         let err = KaguyaDb::open(&db_path).err().expect("must fail closed");
         assert!(err.to_string().contains("schema version 99"));
+
+        let bytes_after = std::fs::read(&db_path).unwrap();
+        assert_eq!(bytes_after, bytes_before);
 
         std::fs::remove_dir_all(dir).unwrap();
     }

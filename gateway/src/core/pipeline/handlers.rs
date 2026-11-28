@@ -19,6 +19,22 @@ fn memory_ids(retrieval: &[RetrievedMemory]) -> Vec<String> {
     retrieval.iter().map(|r| r.id.clone()).collect()
 }
 
+pub(super) fn active_generation_snapshot(
+    state: &SessionState,
+    interrupted: bool,
+) -> (Option<String>, Option<String>) {
+    if interrupted {
+        if let Some((spoken, unspoken)) = &state.active_generation_barge_in {
+            return (
+                (!spoken.trim().is_empty()).then(|| spoken.trim().to_string()),
+                (!unspoken.trim().is_empty()).then(|| unspoken.trim().to_string()),
+            );
+        }
+    }
+    let acc = state.current_response.trim();
+    ((!acc.is_empty()).then(|| acc.to_string()), None)
+}
+
 /// Reset the response buffer and notify clients. Called on `ResponseStarted`.
 pub fn handle_response_started(
     state: &mut SessionState,
@@ -167,6 +183,9 @@ pub fn handle_response_complete(
         actions.push(PipelineAction::PrefillCache);
     }
 
+    let (final_content, _) = active_generation_snapshot(state, was_interrupted);
+    let emotions = state.active_generation_emotions.clone();
+
     state.cancel_active_silence();
     actions.push(PipelineAction::StartSilenceTimers);
     state.cancel_active_gen();
@@ -175,6 +194,8 @@ pub fn handle_response_complete(
         seq,
         generation_id: generation_id.to_string(),
         was_interrupted,
+        content: final_content,
+        emotions,
     });
 
     actions
@@ -260,7 +281,6 @@ pub fn handle_tool_result(
         return vec![];
     }
     let Some((gen_seq, generation_id)) = gen else {
-        state.cancel_active_gen();
         return vec![];
     };
 
@@ -327,7 +347,6 @@ pub fn handle_reasoner_completed(
         return vec![];
     }
     let Some((gen_seq, generation_id)) = gen else {
-        state.cancel_active_gen();
         return vec![];
     };
 
@@ -364,7 +383,6 @@ pub fn handle_reasoner_failed(
         return vec![];
     }
     let Some((gen_seq, generation_id)) = gen else {
-        state.cancel_active_gen();
         return vec![];
     };
 
@@ -635,6 +653,8 @@ mod tests {
                 seq: 15,
                 generation_id: "gen_ord".into(),
                 was_interrupted: false,
+                content: Some("response text".into()),
+                emotions: vec![],
             }
         );
         assert_eq!(actions.len(), 5);
@@ -713,6 +733,8 @@ mod tests {
             seq: 11,
             generation_id: "gen_int".into(),
             was_interrupted: true,
+            content: Some("partial".into()),
+            emotions: vec![],
         }));
     }
 

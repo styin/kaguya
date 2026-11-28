@@ -26,7 +26,13 @@ export type ResponseStartedEvent = {
 };
 export type ResponseCompleteEvent = {
   event_type: "response_complete";
-  data: { seq: number; generation_id: string; interrupted: boolean };
+  data: {
+    seq: number;
+    generation_id: string;
+    interrupted: boolean;
+    content?: string | null;
+    emotions?: string[];
+  };
 };
 export type UserInputEvent = {
   event_type: "user_input";

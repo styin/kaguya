@@ -4,12 +4,13 @@
 
 **Version:** 0.1.0
 
-**Updated:** 2026-10-28
+**Updated:** 2026-11-28
 
 **Audience:** Developers working on Gateway and adjacent service contracts
 
-**Status convention:** **Current** describes the inspected `sessions` branch,
-including R1a deployment/identity and the fixed-scope protocol cleanup. **Target**
+**Status convention:** **Current** describes the inspected `session-2` branch,
+including R1a deployment/identity, R1b naming cleanup, generation correctness,
+and R1c SQLite persistence and WebSocket replay. **Target**
 describes accepted work that is not complete. **Deferred** identifies later
 scope. The implementation plan records validation; source inspection alone does
 not establish runtime or end-to-end acceptance.
@@ -129,7 +130,7 @@ flowchart TD
 | Responsibility | Current implementation | Target / remaining work |
 | --- | --- | --- |
 | Endpoint I/O | WebSocket JSON text/control ingress, raw audio ingress forwarding, semantic metadata egress | Complete browser TTS egress and recovery in R7; OpenPod is deferred |
-| Session and history | One validated fixed `SessionRef`, one instance/session per Gateway, and an in-memory rolling message buffer | Durable history, replay and resume in R1c; multiplexing deferred |
+| Session and history | One validated fixed `SessionRef`, one instance/session per Gateway, durable `EventStore` in `kaguya.db`, and `/ws?since_seq=<u64>` replay | Automatic summarization, resumable branches, and multiplexing deferred |
 | Context assembly | `GenerationStart` combines a reusable `PromptContext` with one typed trigger; active tasks are typed | Aggregate size accounting and explicit oversize behavior in R8 |
 | Memory retrieval/storage | Built-in `RagEngine` behind `RagCapability`; SQLite, BM25, optional vectors | Future providers remain behind the capability boundary |
 | Persona delivery | Load/watch SOUL.md and IDENTITY.md; synthesize memory from RAG; deliver via UpdatePersona | Preserve startup/reconnect behavior through R0/R1 |
@@ -271,9 +272,10 @@ Persona file change:
   push UpdatePersona when possible
 ```
 
-`memory_md` is synthesized data, not a watched file. Current user-history
-appending is gated by Talker readiness; R1 must define durable handling of input
-received while the provider is unavailable.
+`memory_md` is synthesized data, not a watched file. User inputs (`voice` and
+`typed`) are persisted to `kaguya.db` and echoed over WebSocket immediately even
+when Talker is unavailable; runtime authoritative write failures reject the
+event cleanly without fabricating echoes or mutating `SessionState`.
 
 ### 4.4 Post-Response Processing
 
@@ -286,12 +288,11 @@ response history from RAG ingestion:
 - An interrupted response skips that normal completion path. A received `BargeInAck` contributes only its confirmed-spoken text.
 - Completion resets generation activity within `SessionState` and restarts the silence cascade.
 
-The user entry is appended during user-input handling, not as a new paired
-record after every response. R1/R8 must verify interruption and duplicate-event
-behavior rather than assuming the current in-memory flow provides durable
-delivery guarantees. `SessionState.last_user_generation_id` retains the most
-recent user-input generation for RAG source attribution; continuation and silence
-generations receive fresh IDs without replacing that reference.
+The user entry is persisted during user-input handling with optional
+`client_msg_id` deduplication, not as a new paired record after every response.
+Trigger attribution links completed `UserIntent` generations and their triggering
+`user_input` records via `generation_triggers` and `memory_sources` in `kaguya.db`,
+replacing volatile in-memory state.
 
 ### 4.5 Future Evolution and Limits
 
@@ -369,8 +370,8 @@ a two-stage fade/stop design is deferred.
 
 ## 6. Delegation Flow
 
-**Current integration:** Talker emits a DelegateRequest with a task ID and
-description. Gateway's [ReasonerManager](../gateway/src/clients/reasoner.rs)
+**Current integration:** Talker emits a `DelegateRequest` with a description;
+Gateway mints the `task_id` (`tsk_...`) and persists the `task` record, then Gateway's [ReasonerManager](../gateway/src/clients/reasoner.rs)
 tracks a volatile request, connects to the Reasoner endpoint as a gRPC client,
 opens Delegate, and adapts supported outputs into P3 events. It does not spawn a
 Reasoner OS process. Intermediate/output descriptions feed narration; completion
@@ -487,8 +488,9 @@ Console → Supervisor HTTP/SSE:
 
 The endpoint permits one active WebSocket client; a new connection replaces the
 previous one. It is a network transport, even when used on localhost.
-Console receives a fixed `session_init` identity bootstrap, but has no durable
-transcript replay or approval interaction; those remain R1c/R2/R7 work.
+Console receives `session_init` followed by `transcript_replay { up_to_seq, entries }`
+over `/ws?since_seq=<u64>` (backing up across in-flight generations and resetting
+when switching sessions), while approval interaction remains R2/R7 work.
 
 ### Deferred OpenPod
 
@@ -499,12 +501,13 @@ Console remains the current development interface.
 
 ## 12. Output Stream
 
-**Current metadata:** Gateway emits a `session_init` identity bootstrap plus
-sentence, emotion, response-started, response-complete and voice user-input
-events to Console. Response-started, sentence, emotion, and response-complete
-events carry their originating `generation_id`; Console associates each with
-that generation rather than whichever response is most recently open. Tool/task
-detail, typing, presence and transcript replay remain incomplete.
+**Current metadata:** Gateway emits `session_init`, `transcript_replay`,
+sentence, emotion, response-started, response-complete (including final `content`
+and `emotions`), and both `voice` and `typed` `user_input` events (with
+`client_msg_id` deduplication) to Console. Response-started, sentence, emotion,
+and response-complete events carry their originating `generation_id`; Console
+associates each with that generation rather than whichever response is most
+recently open. Tool/task detail, typing, and presence views remain incomplete.
 
 **Current audio:** Talker plays speech on its host. Gateway's
 [OutputManager](../gateway/src/core/output.rs) distributes semantic metadata.
@@ -626,8 +629,8 @@ Listener checks the prefix against its immutable startup scope. It accepts
 configured PCM input or decodes configured Opus; the browser currently sends
 PCM. Gateway never decodes these bytes.
 
-`PromptContext` holds history, memory content, tool definitions, typed active
-tasks and retrieval results. `GenerationStart.trigger` is a oneof of user input,
+`PromptContext` holds history, tool definitions, typed active tasks and
+retrieval results (`PersonaConfig.memory_md` carries synthesized memory). `GenerationStart.trigger` is a oneof of user input,
 tool result (`request_id`, content), Reasoner result (`task_id`, summary),
 Reasoner progress (`task_id`, description), Reasoner failure (`task_id`, message,
 code), or silence (`duration_ms`). Persona is
@@ -649,7 +652,7 @@ and instance/session multiplexing remain future work.
 | Persona files | tokio::fs plus notify watcher |
 | Built-in RAG | rusqlite with bundled SQLite/FTS5; optional HTTP embedder |
 | Configuration | Selected runtime root/profile chooses Gateway settings, explicit portable storage, instance-local manifest, and process topology; shared deployment selection precedes component assembly |
-| Runtime state | One `SessionScope`, in-memory history and `SessionState`, active Reasoner requests and connections; RAG SQLite persists independently |
+| Runtime state | One `SessionScope`, shared `kaguya.db` (`EventStore` + RAG) and `SessionState`, active Reasoner requests and connections |
 | Provider assembly | app.rs constructs components; main.rs initializes runtime/logging; pipeline::run handles the event loop |
 | Process/sandbox lifecycle | Supervisor; not Gateway |
 

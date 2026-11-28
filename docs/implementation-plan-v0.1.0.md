@@ -170,15 +170,15 @@ Bubblewrap (Linux-only), live voice/GPU/browser paths, and Windows `buf format`
 CRLF diffs were not exercised in this Windows run (proto comment formatting
 verified visually).
 
-R1c identity durability, SQLite persistence, and Console replay (2026-11-28, Windows):
+R1c identity durability, SQLite persistence, and Console replay (2026-11-29, Windows):
 
 | Component | Result |
 | --- | --- |
 | Protocol | `kaguya-protocol`: 1 test; `cargo fmt --all --check` |
-| Gateway | 109 library + 7 CLI + 6 `r1c_persistence` tests; `dev-console`: 111 library + 7 CLI + 7 `r1c_persistence` + 1 `runtime_status` test; `cargo doc -p kaguya-gateway --no-deps` with `-D rustdoc::broken-intra-doc-links` |
+| Gateway | 110 library + 7 CLI + 9 `r1c_persistence` tests; `dev-console`: 112 library + 7 CLI + 12 `r1c_persistence` + 1 `runtime_status` test; `cargo doc -p kaguya-gateway --no-deps` with `-D rustdoc::broken-intra-doc-links` |
 | Supervisor | 52 tests (38 library + 3 binary + 2 contract + 9 native); `sandbox-jobobject`: 55 tests (40 library + 3 binary + 3 contract + 9 native) with `--test-threads=1` |
 | Talker | 252 pytest tests (dropped Talker-minted UUID tests after D2 cleanup); `mypy` on 14 source files with `--ignore-missing-imports`; `ruff 0.16.6` lint/format on 29 files |
-| Console | 24 tests (`node --test`), `tsc -b` typecheck, Vite production build |
+| Console | 26 tests (`node --test`), `tsc -b` typecheck, Vite production build |
 | Contracts/tooling | `talker/scripts/gen_proto.py` stub regeneration, `buf lint proto/`, `git diff --check` |
 
 Linux/macOS hosts, Unix directory `fsync`, Bubblewrap, and live voice/GPU/browser

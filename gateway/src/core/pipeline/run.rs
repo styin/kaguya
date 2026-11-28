@@ -11,45 +11,73 @@ use tracing::{debug, error, info, warn};
 
 use crate::core::input_stream::InputReceivers;
 use crate::core::narration::NarrationFilter;
+use crate::core::output::OutputManager;
 use crate::core::types::{ControlSignal, InputEvent};
 use crate::lifecycle::{LifecycleSupervisor, ShutdownReason};
 use crate::storage::events::{
-    EventStore, TriggerRef, UserInputChannel, OUTCOME_ABANDONED, OUTCOME_COMPLETED,
-    OUTCOME_INTERRUPTED,
+    EventStore, FinalizedGeneration, PreemptGeneration, RecordedEvent, TriggerRef,
+    UserInputChannel, OUTCOME_ABANDONED, OUTCOME_COMPLETED, OUTCOME_INTERRUPTED,
 };
 use crate::telemetry::{TelemetryClient, TelemetryCorrelation};
 use kaguya_protocol::proto;
 
 use super::{handlers, PipelineComponents, SessionState};
 
+struct OwnedPreempt {
+    generation_id: String,
+    content: Option<String>,
+    unspoken_text: Option<String>,
+    interrupt_reason: Option<String>,
+    emotions: Vec<String>,
+    retrieved_memory_ids: Vec<String>,
+}
+
+impl OwnedPreempt {
+    fn from_session(session: &SessionState, default_interrupt_reason: &str) -> Option<Self> {
+        let generation_id = session.active_generation_id.clone()?;
+        let (content, unspoken_text) = handlers::active_generation_snapshot(session, true);
+        let interrupt_reason = session
+            .active_generation_interrupt_reason
+            .clone()
+            .unwrap_or_else(|| default_interrupt_reason.to_string());
+        Some(Self {
+            generation_id,
+            content,
+            unspoken_text,
+            interrupt_reason: Some(interrupt_reason),
+            emotions: session.active_generation_emotions.clone(),
+            retrieved_memory_ids: session.active_generation_retrieved_memory_ids.clone(),
+        })
+    }
+
+    fn as_preempt(&self) -> PreemptGeneration<'_> {
+        PreemptGeneration {
+            generation_id: &self.generation_id,
+            content: self.content.as_deref(),
+            unspoken_text: self.unspoken_text.as_deref(),
+            interrupt_reason: self.interrupt_reason.as_deref(),
+            emotions: &self.emotions,
+            retrieved_memory_ids: &self.retrieved_memory_ids,
+        }
+    }
+}
+
 async fn finalize_active_generation(
     event_store: &EventStore,
-    session: &mut SessionState,
+    session: &SessionState,
     outcome: &str,
     default_interrupt_reason: Option<&str>,
-) -> Option<(u64, String)> {
-    let generation_id = session.active_generation_id.clone()?;
-    let fallback_seq = session.active_generation_seq.unwrap_or(0);
-    let (content, unspoken_text) = if outcome == OUTCOME_INTERRUPTED {
-        match &session.active_generation_barge_in {
-            Some((spoken, unspoken)) => (
-                (!spoken.trim().is_empty()).then(|| spoken.trim().to_string()),
-                (!unspoken.trim().is_empty()).then(|| unspoken.trim().to_string()),
-            ),
-            None => {
-                let acc = session.current_response.trim();
-                ((!acc.is_empty()).then(|| acc.to_string()), None)
-            }
-        }
-    } else {
-        let acc = session.current_response.trim();
-        ((!acc.is_empty()).then(|| acc.to_string()), None)
+) -> anyhow::Result<Option<FinalizedGeneration>> {
+    let Some(generation_id) = session.active_generation_id.clone() else {
+        return Ok(None);
     };
+    let (content, unspoken_text) =
+        handlers::active_generation_snapshot(session, outcome == OUTCOME_INTERRUPTED);
     let interrupt_reason = session
         .active_generation_interrupt_reason
         .as_deref()
         .or(default_interrupt_reason);
-    let seq = match event_store
+    let seq = event_store
         .complete_generation(
             &generation_id,
             content.as_deref(),
@@ -59,16 +87,56 @@ async fn finalize_active_generation(
             &session.active_generation_emotions,
             &session.active_generation_retrieved_memory_ids,
         )
+        .await?;
+    Ok(seq.map(|seq| FinalizedGeneration {
+        seq,
+        generation_id,
+        content,
+        emotions: session.active_generation_emotions.clone(),
+    }))
+}
+
+async fn prepare_p3_continuation(
+    event_store: &EventStore,
+    session: &SessionState,
+    output: &OutputManager,
+    trigger_id: &str,
+    before_seq: u64,
+    talker_ready: bool,
+) -> std::result::Result<Option<(RecordedEvent, Vec<proto::ChatMessage>)>, ()> {
+    if !talker_ready {
+        return Ok(None);
+    }
+    let preempt = OwnedPreempt::from_session(session, "preempted");
+    let begun = match event_store
+        .begin_generation_with_history(
+            &[trigger_id.to_string()],
+            &[],
+            Some(before_seq),
+            preempt.as_ref().map(OwnedPreempt::as_preempt),
+        )
         .await
     {
-        Ok(Some(seq)) => seq,
-        Ok(None) => fallback_seq,
+        Ok(begun) => begun,
         Err(error) => {
-            error!(%generation_id, %error, "failed to finalize superseded generation in SQLite");
-            fallback_seq
+            error!(
+                %trigger_id,
+                %error,
+                "failed to persist P3 continuation generation; rejecting in degraded mode"
+            );
+            return Err(());
         }
     };
-    Some((seq, generation_id))
+    if let Some(fin) = begun.preempted {
+        output.send_response_complete(
+            fin.seq,
+            &fin.generation_id,
+            true,
+            fin.content.as_deref(),
+            &fin.emotions,
+        );
+    }
+    Ok(Some((begun.generation, begun.history)))
 }
 
 pub async fn run(
@@ -97,35 +165,52 @@ pub async fn run(
                 match ctrl {
                     ControlSignal::Stop => {
                         info!("P0: STOP");
-                        let interrupted = finalize_active_generation(
+                        let active_gen_id = session.active_generation_id.clone();
+                        let finalized = match finalize_active_generation(
                             event_store,
-                            &mut session,
+                            &session,
                             OUTCOME_INTERRUPTED,
                             Some("stop"),
                         )
-                        .await;
+                        .await
+                        {
+                            Ok(fin) => fin,
+                            Err(error) => {
+                                error!(%error, "failed to finalize active generation on P0 STOP in SQLite");
+                                None
+                            }
+                        };
                         if let Err(error) = event_store.interrupt_active_tasks().await {
                             error!(%error, "failed to mark active tasks interrupted in SQLite");
                         }
-                        if let Some((_, ref generation_id)) = interrupted {
+                        if let Some(ref generation_id) = active_gen_id {
                             talker.barge_in(generation_id).await;
                         }
                         session.cancel_active_gen();
                         session.cancel_active_silence();
                         reasoner.cancel_all().await;
-                        if let Some((seq, generation_id)) = interrupted {
-                            pipeline.output.send_response_complete(seq, &generation_id, true);
+                        if let Some(fin) = finalized {
+                            pipeline.output.send_response_complete(
+                                fin.seq,
+                                &fin.generation_id,
+                                true,
+                                fin.content.as_deref(),
+                                &fin.emotions,
+                            );
                         }
                     }
                     ControlSignal::Shutdown => {
                         info!("P0: SHUTDOWN");
-                        let _ = finalize_active_generation(
+                        if let Err(error) = finalize_active_generation(
                             event_store,
-                            &mut session,
+                            &session,
                             OUTCOME_ABANDONED,
                             None,
                         )
-                        .await;
+                        .await
+                        {
+                            error!(%error, "failed to abandon active generation on P0 SHUTDOWN");
+                        }
                         session.cancel_active_gen();
                         session.cancel_active_silence();
                         reasoner.cancel_all().await;
@@ -230,28 +315,14 @@ pub async fn run(
                         } else {
                             OUTCOME_COMPLETED
                         };
-                        let (final_content, unspoken_text) = if rc.was_interrupted {
-                            match &session.active_generation_barge_in {
-                                Some((spoken, unspoken)) => (
-                                    (!spoken.trim().is_empty()).then(|| spoken.trim().to_string()),
-                                    (!unspoken.trim().is_empty()).then(|| unspoken.trim().to_string()),
-                                ),
-                                None => {
-                                    let acc = session.current_response.trim();
-                                    ((!acc.is_empty()).then(|| acc.to_string()), None)
-                                }
-                            }
-                        } else {
-                            let acc = session.current_response.trim();
-                            ((!acc.is_empty()).then(|| acc.to_string()), None)
-                        };
+                        let (final_content, unspoken_text) =
+                            handlers::active_generation_snapshot(&session, rc.was_interrupted);
                         let interrupt_reason = rc.was_interrupted.then(|| {
                             session
                                 .active_generation_interrupt_reason
                                 .clone()
                                 .unwrap_or_else(|| "vad_barge_in".into())
                         });
-                        let fallback_seq = session.active_generation_seq.unwrap_or(0);
                         let completed_seq = match event_store
                             .complete_generation(
                                 generation_id,
@@ -265,10 +336,13 @@ pub async fn run(
                             .await
                         {
                             Ok(Some(seq)) => seq,
-                            Ok(None) => fallback_seq,
+                            Ok(None) => {
+                                warn!(%generation_id, "generation already finalized before ResponseComplete; skipping duplicate completion");
+                                continue;
+                            }
                             Err(error) => {
-                                error!(%generation_id, %error, "failed to persist generation completion");
-                                fallback_seq
+                                error!(%generation_id, %error, "failed to persist generation completion; skipping completion in degraded mode");
+                                continue;
                             }
                         };
                         let triggers = match event_store.triggers_for_generation(generation_id).await {
@@ -350,87 +424,84 @@ pub async fn run(
                     );
                 }
 
-                let (retrieval, recent, tool_defs, tasks, rag_elapsed_ms) = if ready {
+                let (retrieval, begun_opt, tool_defs, tasks, rag_elapsed_ms) = if ready {
                     let rag_started = std::time::Instant::now();
                     let retrieval = rag.retrieve(&text).await;
                     let rag_elapsed_ms = rag_started.elapsed().as_millis() as u64;
-                    match event_store.recent_for_prompt(Some(recorded.seq)).await {
-                        Ok(history) => (
+                    let retrieved_memory_ids: Vec<String> =
+                        retrieval.iter().map(|result| result.id.clone()).collect();
+                    let preempt = OwnedPreempt::from_session(&session, "preempted");
+                    match event_store
+                        .begin_generation_with_history(
+                            &[recorded.id.clone()],
+                            &retrieved_memory_ids,
+                            Some(recorded.seq),
+                            preempt.as_ref().map(OwnedPreempt::as_preempt),
+                        )
+                        .await
+                    {
+                        Ok(begun) => (
                             retrieval,
-                            history,
+                            Some(begun),
                             tools.definitions(),
                             reasoner.active_tasks().await,
                             Some(rag_elapsed_ms),
                         ),
                         Err(error) => {
-                            error!(%error, "failed to read prompt history; skipping P1 dispatch in degraded mode");
-                            (retrieval, vec![], vec![], vec![], None)
-                        }
-                    }
-                } else {
-                    (vec![], vec![], vec![], vec![], None)
-                };
-
-                let rag_result_count = retrieval.len();
-                let rag_top_score = retrieval
-                    .iter()
-                    .map(|result| result.score)
-                    .fold(None, |best: Option<f32>, score| {
-                        Some(best.map_or(score, |current| current.max(score)))
-                    });
-                let mut rag_source_counts = std::collections::BTreeMap::<String, usize>::new();
-                let mut retrieved_memory_ids = Vec::with_capacity(retrieval.len());
-                for result in &retrieval {
-                    *rag_source_counts.entry(result.retriever.clone()).or_insert(0) += 1;
-                    retrieved_memory_ids.push(result.id.clone());
-                }
-
-                let gen_record = if rag_elapsed_ms.is_some() {
-                    match event_store
-                        .begin_generation(&[recorded.id.clone()], &retrieved_memory_ids)
-                        .await
-                    {
-                        Ok(gen_rec) => {
-                            if let Some((old_seq, old_gen_id)) = finalize_active_generation(
-                                event_store,
-                                &mut session,
-                                OUTCOME_INTERRUPTED,
-                                Some("preempted"),
-                            )
-                            .await
-                            {
-                                pipeline
-                                    .output
-                                    .send_response_complete(old_seq, &old_gen_id, true);
-                            }
-                            Some(gen_rec)
-                        }
-                        Err(error) => {
                             error!(input_id = %recorded.id, %error, "failed to persist P1 generation; skipping dispatch in degraded mode");
-                            None
+                            (vec![], None, vec![], vec![], None)
                         }
                     }
                 } else {
-                    None
+                    (vec![], None, vec![], vec![], None)
                 };
 
-                if let (Some(duration_ms), Some(ref gen_rec)) = (rag_elapsed_ms, &gen_record) {
-                    telemetry.emit(
-                        "rag.retrieve.completed",
-                        TelemetryCorrelation {
-                            input_id: Some(recorded.id.clone()),
-                            generation_id: Some(gen_rec.id.clone()),
-                            ..Default::default()
-                        },
-                        serde_json::json!({
-                            "duration_ms": duration_ms,
-                            "fused_hits": rag_result_count,
-                            "top_score": rag_top_score,
-                            "source_counts": rag_source_counts,
-                            "query_chars": text.chars().count(),
-                        }),
-                    );
-                }
+                let (gen_record, recent) = match begun_opt {
+                    Some(begun) => {
+                        if let Some(fin) = begun.preempted {
+                            pipeline.output.send_response_complete(
+                                fin.seq,
+                                &fin.generation_id,
+                                true,
+                                fin.content.as_deref(),
+                                &fin.emotions,
+                            );
+                        }
+                        if let Some(duration_ms) = rag_elapsed_ms {
+                            let rag_result_count = retrieval.len();
+                            let rag_top_score = retrieval
+                                .iter()
+                                .map(|result| result.score)
+                                .fold(None, |best: Option<f32>, score| {
+                                    Some(best.map_or(score, |current| current.max(score)))
+                                });
+                            let mut rag_source_counts =
+                                std::collections::BTreeMap::<String, usize>::new();
+                            for result in &retrieval {
+                                *rag_source_counts
+                                    .entry(result.retriever.clone())
+                                    .or_insert(0) += 1;
+                            }
+                            telemetry.emit(
+                                "rag.retrieve.completed",
+                                TelemetryCorrelation {
+                                    input_id: Some(recorded.id.clone()),
+                                    generation_id: Some(begun.generation.id.clone()),
+                                    ..Default::default()
+                                },
+                                serde_json::json!({
+                                    "duration_ms": duration_ms,
+                                    "fused_hits": rag_result_count,
+                                    "top_score": rag_top_score,
+                                    "source_counts": rag_source_counts,
+                                    "query_chars": text.chars().count(),
+                                }),
+                            );
+                        }
+                        (Some(begun.generation), begun.history)
+                    }
+                    None => (None, vec![]),
+                };
 
                 let trigger_ref = TriggerRef {
                     id: recorded.id,
@@ -488,38 +559,20 @@ pub async fn run(
                             }
                         };
                         let ready = talker.is_ready();
-                        let (gen_rec, recent) = if ready {
-                            let recent = match event_store.recent_for_prompt(Some(result_rec.seq)).await {
-                                Ok(h) => h,
-                                Err(error) => {
-                                    error!(%error, "failed to read history for tool_result");
-                                    continue;
-                                }
-                            };
-                            match event_store.begin_generation(&[result_rec.id.clone()], &[]).await {
-                                Ok(gen_rec) => {
-                                    if let Some((old_seq, old_gen_id)) = finalize_active_generation(
-                                        event_store,
-                                        &mut session,
-                                        OUTCOME_INTERRUPTED,
-                                        Some("preempted"),
-                                    )
-                                    .await
-                                    {
-                                        pipeline
-                                            .output
-                                            .send_response_complete(old_seq, &old_gen_id, true);
-                                    }
-                                    (Some(gen_rec), recent)
-                                }
-                                Err(error) => {
-                                    error!(%error, "failed to persist tool continuation generation");
-                                    (None, vec![])
-                                }
-                            }
-                        } else {
-                            (None, vec![])
+                        let Ok(continuation) = prepare_p3_continuation(
+                            event_store,
+                            &session,
+                            pipeline.output,
+                            &result_rec.id,
+                            result_rec.seq,
+                            ready,
+                        )
+                        .await
+                        else {
+                            continue;
                         };
+                        let (gen_rec, recent) = continuation.unzip();
+                        let recent = recent.unwrap_or_default();
                         let tool_defs = tools.definitions();
                         let tasks = reasoner.active_tasks().await;
                         handlers::handle_tool_result(
@@ -600,38 +653,20 @@ pub async fn run(
                             }
                         };
                         let ready = talker.is_ready();
-                        let (gen_rec, recent) = if ready {
-                            let recent = match event_store.recent_for_prompt(Some(res_rec.seq)).await {
-                                Ok(h) => h,
-                                Err(error) => {
-                                    error!(%error, "failed to read history for reasoner_result");
-                                    continue;
-                                }
-                            };
-                            match event_store.begin_generation(&[res_rec.id.clone()], &[]).await {
-                                Ok(gen_rec) => {
-                                    if let Some((old_seq, old_gen_id)) = finalize_active_generation(
-                                        event_store,
-                                        &mut session,
-                                        OUTCOME_INTERRUPTED,
-                                        Some("preempted"),
-                                    )
-                                    .await
-                                    {
-                                        pipeline
-                                            .output
-                                            .send_response_complete(old_seq, &old_gen_id, true);
-                                    }
-                                    (Some(gen_rec), recent)
-                                }
-                                Err(error) => {
-                                    error!(%error, "failed to persist reasoner result generation");
-                                    (None, vec![])
-                                }
-                            }
-                        } else {
-                            (None, vec![])
+                        let Ok(continuation) = prepare_p3_continuation(
+                            event_store,
+                            &session,
+                            pipeline.output,
+                            &res_rec.id,
+                            res_rec.seq,
+                            ready,
+                        )
+                        .await
+                        else {
+                            continue;
                         };
+                        let (gen_rec, recent) = continuation.unzip();
+                        let recent = recent.unwrap_or_default();
                         let tool_defs = tools.definitions();
                         let tasks = reasoner.active_tasks().await;
                         handlers::handle_reasoner_completed(
@@ -662,38 +697,20 @@ pub async fn run(
                             }
                         };
                         let ready = talker.is_ready();
-                        let (gen_rec, recent) = if ready {
-                            let recent = match event_store.recent_for_prompt(Some(fail_rec.seq)).await {
-                                Ok(h) => h,
-                                Err(error) => {
-                                    error!(%error, "failed to read history for reasoner_failure");
-                                    continue;
-                                }
-                            };
-                            match event_store.begin_generation(&[fail_rec.id.clone()], &[]).await {
-                                Ok(gen_rec) => {
-                                    if let Some((old_seq, old_gen_id)) = finalize_active_generation(
-                                        event_store,
-                                        &mut session,
-                                        OUTCOME_INTERRUPTED,
-                                        Some("preempted"),
-                                    )
-                                    .await
-                                    {
-                                        pipeline
-                                            .output
-                                            .send_response_complete(old_seq, &old_gen_id, true);
-                                    }
-                                    (Some(gen_rec), recent)
-                                }
-                                Err(error) => {
-                                    error!(%error, "failed to persist reasoner failure generation");
-                                    (None, vec![])
-                                }
-                            }
-                        } else {
-                            (None, vec![])
+                        let Ok(continuation) = prepare_p3_continuation(
+                            event_store,
+                            &session,
+                            pipeline.output,
+                            &fail_rec.id,
+                            fail_rec.seq,
+                            ready,
+                        )
+                        .await
+                        else {
+                            continue;
                         };
+                        let (gen_rec, recent) = continuation.unzip();
+                        let recent = recent.unwrap_or_default();
                         let tool_defs = tools.definitions();
                         let tasks = reasoner.active_tasks().await;
                         handlers::handle_reasoner_failed(

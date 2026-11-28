@@ -138,9 +138,16 @@ impl<'a> ActionExecutor<'a> {
                 seq,
                 generation_id,
                 was_interrupted,
+                content,
+                emotions,
             } => {
-                self.output
-                    .send_response_complete(seq, &generation_id, was_interrupted);
+                self.output.send_response_complete(
+                    seq,
+                    &generation_id,
+                    was_interrupted,
+                    content.as_deref(),
+                    &emotions,
+                );
             }
 
             PipelineAction::SendUserInput {

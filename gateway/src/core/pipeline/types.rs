@@ -144,6 +144,8 @@ pub enum PipelineAction {
         seq: u64,
         generation_id: String,
         was_interrupted: bool,
+        content: Option<String>,
+        emotions: Vec<String>,
     },
     /// Echo user input to WebSocket clients.
     SendUserInput {

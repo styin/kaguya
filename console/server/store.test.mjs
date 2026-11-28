@@ -3,14 +3,19 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
-// Load the production selector with the existing Vite compiler dependency.
-// Only the browser location constant is substituted; projection logic is unchanged.
-const compiled = await build({
-  entryPoints: [fileURLToPath(new URL("../src/store.ts", import.meta.url))],
-  bundle: true, write: false, format: "esm", platform: "browser",
-  define: { "window.location.host": '"localhost"', "process.env.NODE_ENV": '"production"' },
-});
-const store = await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString("base64")}`);
+// Load the production selector and WS client with the existing Vite compiler dependency.
+// Only the browser location constant is substituted; projection and reconnect logic are unchanged.
+globalThis.window ??= { location: { host: "127.0.0.1:8080" } };
+async function loadModule(relPath) {
+  const compiled = await build({
+    entryPoints: [fileURLToPath(new URL(relPath, import.meta.url))],
+    bundle: true, write: false, format: "esm", platform: "browser",
+    define: { "window.location.host": '"127.0.0.1:8080"', "process.env.NODE_ENV": '"production"' },
+  });
+  return import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString("base64")}`);
+}
+const store = await loadModule("../src/store.ts");
+const { createWsClient } = await loadModule("../src/ws.ts");
 const incoming = (ts, event_type, data) => ({ kind: "ws_in", ts, msg: { event_type, data } });
 const outgoing = (ts, msg) => ({ kind: "ws_out", ts, msg });
 
@@ -104,4 +109,168 @@ test("transcript_replay hydrates history and updates in-flight generations on re
   assert.deepEqual(entries[1].sentences.map((s) => s.text), ["part 1 part 2"]);
   assert.equal(entries[2].outcome, "abandoned");
   assert.equal(store.selectReconnectSinceSeq(afterReconnect, 7), 7);
+});
+
+test("response_complete reconciles missing pre-connect sentences and emotions without dropping full stream timestamps", () => {
+  const fullStream = store.selectTranscript([
+    incoming(10, "response_started", { seq: 1, generation_id: "g_full", triggered_by: [{ id: "inp_1", kind: "user_input" }] }),
+    incoming(15, "sentence", { generation_id: "g_full", text: "One." }),
+    incoming(25, "sentence", { generation_id: "g_full", text: "Two." }),
+    incoming(30, "emotion", { generation_id: "g_full", emotion: "calm" }),
+    incoming(40, "response_complete", { seq: 1, generation_id: "g_full", interrupted: false, content: "One. Two.", emotions: ["calm"] }),
+  ]);
+  assert.deepEqual(fullStream[0].sentences, [
+    { text: "One.", ts: 15 },
+    { text: "Two.", ts: 25 },
+  ]);
+  assert.equal(fullStream[0].emotion, "calm");
+
+  const midConnect = store.selectTranscript([
+    incoming(100, "transcript_replay", {
+      up_to_seq: 2,
+      entries: [
+        {
+          kind: "generation",
+          seq: 2,
+          generation_id: "g_mid",
+          triggered_by: [{ id: "inp_2", kind: "user_input" }],
+          content: null,
+          emotions: [],
+          outcome: null,
+          created_at_ms: 90,
+          completed_at_ms: null,
+        },
+      ],
+    }),
+    incoming(110, "sentence", { generation_id: "g_mid", text: "Second sentence after connect." }),
+    incoming(120, "response_complete", {
+      seq: 2,
+      generation_id: "g_mid",
+      interrupted: false,
+      content: "First sentence before connect. Second sentence after connect.",
+      emotions: ["joy"],
+    }),
+  ]);
+  assert.deepEqual(midConnect[0].sentences, [
+    { text: "First sentence before connect. Second sentence after connect.", ts: 120 },
+  ]);
+  assert.equal(midConnect[0].emotion, "joy");
+});
+
+test("reconnecting Console to a new session resets cursor to since_seq=0 and hydrates new session entries", async () => {
+  class FakeWebSocket {
+    static OPEN = 1;
+    static instances = [];
+    static sessions = [];
+    static activeIndex = 0;
+
+    constructor(url) {
+      this.url = url;
+      this.readyState = FakeWebSocket.OPEN;
+      this.binaryType = "";
+      this.onopen = null;
+      this.onmessage = null;
+      this.onclose = null;
+      this.onerror = null;
+      FakeWebSocket.instances.push(this);
+
+      queueMicrotask(() => {
+        if (!this.onmessage) return;
+        this.onopen?.();
+        const parsed = new URL(this.url);
+        const sinceSeq = Number(parsed.searchParams.get("since_seq") ?? "0");
+        const session = FakeWebSocket.sessions[FakeWebSocket.activeIndex];
+        this.deliver({
+          event_type: "session_init",
+          data: { instance_id: session.instance_id, session_id: session.session_id },
+        });
+        if (!this.onmessage) return;
+        const upToSeq = session.entries.reduce((m, e) => Math.max(m, e.seq), 0);
+        this.deliver({
+          event_type: "transcript_replay",
+          data: {
+            up_to_seq: upToSeq,
+            entries: session.entries.filter((e) => e.seq > sinceSeq && e.seq <= upToSeq),
+          },
+        });
+      });
+    }
+
+    deliver(msg) {
+      this.onmessage?.({ data: JSON.stringify(msg) });
+    }
+
+    simulateDrop() {
+      this.readyState = 3;
+      this.onclose?.({ code: 1006 });
+    }
+
+    send() {}
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  FakeWebSocket.sessions = [
+    {
+      instance_id: "11111111-1111-4111-8111-111111111111",
+      session_id: "22222222-2222-4222-8222-222222222222",
+      entries: [],
+    },
+    {
+      instance_id: "33333333-3333-4333-8333-333333333333",
+      session_id: "44444444-4444-4444-8444-444444444444",
+      entries: [
+        { kind: "user_input", seq: 1, input_id: "inp_b1", text: "hello B", channel: "typed", created_at_ms: 1000 },
+        {
+          kind: "generation",
+          seq: 2,
+          generation_id: "gen_b2",
+          triggered_by: [{ id: "inp_b1", kind: "user_input" }],
+          content: "reply B",
+          emotions: ["neutral"],
+          outcome: "completed",
+          created_at_ms: 1010,
+          completed_at_ms: 1050,
+        },
+      ],
+    },
+  ];
+
+  const prevWs = globalThis.WebSocket;
+  globalThis.WebSocket = FakeWebSocket;
+  try {
+    const client = createWsClient({
+      onStatus: store.actions.setWsStatus,
+      onMessage: (msg) => store.actions.recordWsIn(msg),
+      getSinceSeq: () => {
+        const cur = store.getState();
+        return store.selectReconnectSinceSeq(cur.events, cur.lastSeq);
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    FakeWebSocket.instances[0].deliver({
+      event_type: "user_input",
+      data: { seq: 10, input_id: "inp_a10", text: "session A", channel: "typed" },
+    });
+    assert.equal(store.getState().lastSeq, 10);
+
+    FakeWebSocket.activeIndex = 1;
+    FakeWebSocket.instances[0].simulateDrop();
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(FakeWebSocket.instances.length, 3);
+    assert.equal(FakeWebSocket.instances[1].url, "ws://127.0.0.1:8080/ws?since_seq=10");
+    assert.equal(FakeWebSocket.instances[2].url, "ws://127.0.0.1:8080/ws");
+    assert.equal(store.selectTranscript(store.getState().events).length, 2);
+    assert.equal(store.getState().lastSeq, 2);
+
+    client.reconnect();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(store.selectTranscript(store.getState().events).length, 2);
+    client.close();
+  } finally {
+    globalThis.WebSocket = prevWs;
+  }
 });

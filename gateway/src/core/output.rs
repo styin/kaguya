@@ -62,13 +62,22 @@ impl OutputManager {
         });
     }
 
-    pub fn send_response_complete(&self, seq: u64, generation_id: &str, interrupted: bool) {
+    pub fn send_response_complete(
+        &self,
+        seq: u64,
+        generation_id: &str,
+        interrupted: bool,
+        content: Option<&str>,
+        emotions: &[String],
+    ) {
         let _ = self.metadata_tx.send(MetadataEvent {
             event_type: "response_complete".into(),
             data: serde_json::json!({
                 "seq": seq,
                 "generation_id": generation_id,
                 "interrupted": interrupted,
+                "content": content,
+                "emotions": emotions,
             }),
             replay_meta: LiveReplayMeta {
                 seq: Some(seq),
