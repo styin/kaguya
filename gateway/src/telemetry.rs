@@ -8,14 +8,24 @@ pub struct TelemetryClient {
     scope: SessionScope,
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct TelemetryCorrelation {
+    pub input_id: Option<String>,
+    pub generation_id: Option<String>,
+    pub request_id: Option<String>,
+    pub task_id: Option<String>,
+}
+
 #[derive(Debug, serde::Serialize)]
 struct TelemetryPayload {
     source: String,
     kind: String,
     instance_id: String,
     session_id: String,
+    input_id: Option<String>,
     generation_id: Option<String>,
     request_id: Option<String>,
+    task_id: Option<String>,
     fields: serde_json::Value,
 }
 
@@ -36,8 +46,7 @@ impl TelemetryClient {
     pub fn emit(
         &self,
         kind: impl Into<String>,
-        generation_id: Option<String>,
-        request_id: Option<String>,
+        correlation: TelemetryCorrelation,
         fields: serde_json::Value,
     ) {
         let payload = TelemetryPayload {
@@ -45,8 +54,10 @@ impl TelemetryClient {
             kind: kind.into(),
             instance_id: self.scope.instance_id().to_string(),
             session_id: self.scope.session_id().to_string(),
-            generation_id,
-            request_id,
+            input_id: correlation.input_id,
+            generation_id: correlation.generation_id,
+            request_id: correlation.request_id,
+            task_id: correlation.task_id,
             fields,
         };
         let http = self.http.clone();
@@ -76,20 +87,26 @@ mod tests {
             kind: "rag.retrieve.completed".into(),
             instance_id: scope.instance_id().to_string(),
             session_id: scope.session_id().to_string(),
+            input_id: Some("inp-1".into()),
             generation_id: Some("gen-1".into()),
             request_id: Some("req-1".into()),
+            task_id: Some("tsk-1".into()),
             fields: serde_json::json!({ "duration_ms": 5 }),
         };
 
         let value = serde_json::to_value(&payload).unwrap();
         assert_eq!(value["instance_id"], scope.instance_id().to_string());
         assert_eq!(value["session_id"], scope.session_id().to_string());
+        assert_eq!(value["input_id"], "inp-1");
         assert_eq!(value["generation_id"], "gen-1");
         assert_eq!(value["request_id"], "req-1");
+        assert_eq!(value["task_id"], "tsk-1");
         assert!(value.get("instanceId").is_none());
         assert!(value.get("sessionId").is_none());
+        assert!(value.get("inputId").is_none());
         assert!(value.get("generationId").is_none());
         assert!(value.get("requestId").is_none());
+        assert!(value.get("taskId").is_none());
 
         let incoming: IncomingTelemetryEvent = serde_json::from_value(value).unwrap();
         assert_eq!(incoming.source, "gateway");
@@ -102,7 +119,9 @@ mod tests {
             incoming.session_id.as_deref(),
             Some(scope.session_id().to_string().as_str())
         );
+        assert_eq!(incoming.input_id.as_deref(), Some("inp-1"));
         assert_eq!(incoming.generation_id.as_deref(), Some("gen-1"));
         assert_eq!(incoming.request_id.as_deref(), Some("req-1"));
+        assert_eq!(incoming.task_id.as_deref(), Some("tsk-1"));
     }
 }

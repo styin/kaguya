@@ -18,7 +18,7 @@ use tonic::transport::Channel;
 use tracing::{debug, error, info, warn};
 
 use crate::lifecycle::{ManagedConnectionHandle, Readiness, ReconnectPolicy, TaskSpawner};
-use crate::telemetry::TelemetryClient;
+use crate::telemetry::{TelemetryClient, TelemetryCorrelation};
 use kaguya_protocol::proto;
 use kaguya_protocol::proto::talker_service_client::TalkerServiceClient;
 use kaguya_protocol::session_scope::SessionScope;
@@ -151,6 +151,7 @@ impl TalkerClient {
     pub async fn dispatch(
         &self,
         mut ctx: proto::GenerationStart,
+        trigger_ids: Vec<String>,
         output_tx: mpsc::Sender<proto::TalkerOutput>,
     ) -> CancellationToken {
         ctx.session = Some(self.scope.to_proto());
@@ -171,18 +172,20 @@ impl TalkerClient {
         if let Some(telemetry) = &telemetry {
             telemetry.emit(
                 "talker.dispatch.started",
-                Some(generation_id.clone()),
-                None,
+                TelemetryCorrelation {
+                    generation_id: Some(generation_id.clone()),
+                    ..Default::default()
+                },
                 serde_json::json!({
                     "history_count": ctx.prompt_context.as_ref().map_or(0, |prompt| prompt.history.len()),
                     "retrieval_count": ctx.prompt_context.as_ref().map_or(0, |prompt| prompt.retrieval_results.len()),
-                    "memory_chars": ctx.prompt_context.as_ref().map_or(0, |prompt| prompt.memory_contents.chars().count()),
                     "tool_count": ctx.prompt_context.as_ref().map_or(0, |prompt| prompt.tools.len()),
                     "user_input_chars": match ctx.trigger.as_ref() {
                         Some(proto::generation_start::Trigger::UserInput(input)) => input.text.chars().count(),
                         _ => 0,
                     },
                     "trigger": trigger_name(ctx.trigger.as_ref()),
+                    "trigger_ids": trigger_ids,
                 }),
             );
         }
@@ -258,8 +261,10 @@ impl TalkerClient {
                                         first_output_sent = true;
                                         telemetry.emit(
                                             "talker.first_output",
-                                            Some(generation_id.clone()),
-                                            None,
+                                            TelemetryCorrelation {
+                                                generation_id: Some(generation_id.clone()),
+                                                ..Default::default()
+                                            },
                                             serde_json::json!({
                                                 "duration_ms": dispatch_started.elapsed().as_millis() as u64,
                                             }),
@@ -274,8 +279,10 @@ impl TalkerClient {
                                         first_sentence_sent = true;
                                         telemetry.emit(
                                             "talker.first_sentence",
-                                            Some(generation_id.clone()),
-                                            None,
+                                            TelemetryCorrelation {
+                                                generation_id: Some(generation_id.clone()),
+                                                ..Default::default()
+                                            },
                                             serde_json::json!({
                                                 "duration_ms": dispatch_started.elapsed().as_millis() as u64,
                                             }),
@@ -759,15 +766,7 @@ mod tests {
     }
 
     fn start_for() -> proto::GenerationStart {
-        crate::core::context::assemble_from_data(
-            "generation-1",
-            "hello",
-            vec![],
-            "",
-            vec![],
-            vec![],
-            &[],
-        )
+        crate::core::context::assemble_from_data("generation-1", "hello", vec![], &[], vec![], &[])
     }
 
     struct HandshakeTalker {
@@ -812,12 +811,10 @@ mod tests {
                     emotion: "joy".into(),
                 }),
                 Payload::ToolRequest(proto::ToolRequest {
-                    request_id: "request-1".into(),
                     tool_name: "read_file".into(),
                     args_json: "{}".into(),
                 }),
                 Payload::DelegateRequest(proto::DelegateRequest {
-                    task_id: "task-1".into(),
                     description: "research".into(),
                 }),
                 Payload::BargeInAck(proto::BargeInAck {
@@ -911,7 +908,7 @@ mod tests {
         assert_eq!(connection.readiness(), Readiness::Ready);
         client.prefill_cache(proto::PromptContext::default()).await;
         let (tx, mut rx) = mpsc::channel(4);
-        client.dispatch(start_for(), tx).await;
+        client.dispatch(start_for(), vec!["inp-1".into()], tx).await;
         let observed = tokio::time::timeout(Duration::from_secs(3), received.recv())
             .await
             .unwrap()
@@ -948,7 +945,7 @@ mod tests {
                 test_scope(),
             );
             let (tx, mut rx) = mpsc::channel(4);
-            client.dispatch(start_for(), tx).await;
+            client.dispatch(start_for(), vec!["inp-1".into()], tx).await;
             let mut count = 0;
             while tokio::time::timeout(Duration::from_secs(3), rx.recv())
                 .await
@@ -1091,7 +1088,9 @@ mod tests {
         let (out_tx, mut out_rx) = mpsc::channel(16);
         let mut gen1_ctx = start_for();
         gen1_ctx.generation_id = "gen-1".into();
-        let token1 = client.dispatch(gen1_ctx, out_tx.clone()).await;
+        let token1 = client
+            .dispatch(gen1_ctx, vec!["inp-1".into()], out_tx.clone())
+            .await;
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(3), opened_rx.recv())
                 .await
@@ -1102,7 +1101,9 @@ mod tests {
 
         let mut gen2_ctx = start_for();
         gen2_ctx.generation_id = "gen-2".into();
-        let _token2 = client.dispatch(gen2_ctx, out_tx).await;
+        let _token2 = client
+            .dispatch(gen2_ctx, vec!["inp-2".into()], out_tx)
+            .await;
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(3), opened_rx.recv())
                 .await

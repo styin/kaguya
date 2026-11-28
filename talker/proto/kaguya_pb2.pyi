@@ -110,20 +110,17 @@ class ChatMessage(_message.Message):
     ROLE_FIELD_NUMBER: _builtins.int
     CONTENT_FIELD_NUMBER: _builtins.int
     NAME_FIELD_NUMBER: _builtins.int
-    TIMESTAMP_MS_FIELD_NUMBER: _builtins.int
     role: Global___Role.ValueType
     content: _builtins.str
     name: _builtins.str
-    timestamp_ms: _builtins.int
     def __init__(
         self,
         *,
         role: Global___Role.ValueType = ...,
         content: _builtins.str = ...,
         name: _builtins.str = ...,
-        timestamp_ms: _builtins.int = ...,
     ) -> None: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["content", b"content", "name", b"name", "role", b"role", "timestamp_ms", b"timestamp_ms"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["content", b"content", "name", b"name", "role", b"role"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
 
 Global___ChatMessage: _TypeAlias = ChatMessage  # noqa: Y015
@@ -379,16 +376,14 @@ Global___BargeInSignal: _TypeAlias = BargeInSignal  # noqa: Y015
 
 @_typing.final
 class PromptContext(_message.Message):
-    """Reusable per-call context. Persona remains a change-driven UpdatePersona RPC."""
+    """Reusable per-call context. Persona (including memory_md) remains a change-driven UpdatePersona RPC."""
 
     DESCRIPTOR: _descriptor.Descriptor
 
     HISTORY_FIELD_NUMBER: _builtins.int
-    MEMORY_CONTENTS_FIELD_NUMBER: _builtins.int
     TOOLS_FIELD_NUMBER: _builtins.int
     ACTIVE_TASKS_FIELD_NUMBER: _builtins.int
     RETRIEVAL_RESULTS_FIELD_NUMBER: _builtins.int
-    memory_contents: _builtins.str
     @_builtins.property
     def history(self) -> _containers.RepeatedCompositeFieldContainer[Global___ChatMessage]: ...
     @_builtins.property
@@ -401,12 +396,11 @@ class PromptContext(_message.Message):
         self,
         *,
         history: _abc.Iterable[Global___ChatMessage] | None = ...,
-        memory_contents: _builtins.str = ...,
         tools: _abc.Iterable[Global___ToolDefinition] | None = ...,
         active_tasks: _abc.Iterable[Global___ActiveTask] | None = ...,
         retrieval_results: _abc.Iterable[Global___RetrievalResult] | None = ...,
     ) -> None: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["active_tasks", b"active_tasks", "history", b"history", "memory_contents", b"memory_contents", "retrieval_results", b"retrieval_results", "tools", b"tools"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["active_tasks", b"active_tasks", "history", b"history", "retrieval_results", b"retrieval_results", "tools", b"tools"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
 
 Global___PromptContext: _TypeAlias = PromptContext  # noqa: Y015
@@ -604,24 +598,18 @@ class RetrievalResult(_message.Message):
 
     DESCRIPTOR: _descriptor.Descriptor
 
-    ID_FIELD_NUMBER: _builtins.int
+    RETRIEVER_FIELD_NUMBER: _builtins.int
     CONTENT_FIELD_NUMBER: _builtins.int
-    SOURCE_FIELD_NUMBER: _builtins.int
-    SCORE_FIELD_NUMBER: _builtins.int
-    id: _builtins.str
-    content: _builtins.str
-    source: _builtins.str
+    retriever: _builtins.str
     """"bm25" | "vector" """
-    score: _builtins.float
+    content: _builtins.str
     def __init__(
         self,
         *,
-        id: _builtins.str = ...,
+        retriever: _builtins.str = ...,
         content: _builtins.str = ...,
-        source: _builtins.str = ...,
-        score: _builtins.float = ...,
     ) -> None: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["content", b"content", "id", b"id", "score", b"score", "source", b"source"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["content", b"content", "retriever", b"retriever"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
 
 Global___RetrievalResult: _TypeAlias = RetrievalResult  # noqa: Y015
@@ -744,20 +732,17 @@ Global___EmotionEvent: _TypeAlias = EmotionEvent  # noqa: Y015
 class ToolRequest(_message.Message):
     DESCRIPTOR: _descriptor.Descriptor
 
-    REQUEST_ID_FIELD_NUMBER: _builtins.int
     TOOL_NAME_FIELD_NUMBER: _builtins.int
     ARGS_JSON_FIELD_NUMBER: _builtins.int
-    request_id: _builtins.str
     tool_name: _builtins.str
     args_json: _builtins.str
     def __init__(
         self,
         *,
-        request_id: _builtins.str = ...,
         tool_name: _builtins.str = ...,
         args_json: _builtins.str = ...,
     ) -> None: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["args_json", b"args_json", "request_id", b"request_id", "tool_name", b"tool_name"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["args_json", b"args_json", "tool_name", b"tool_name"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
 
 Global___ToolRequest: _TypeAlias = ToolRequest  # noqa: Y015
@@ -766,17 +751,14 @@ Global___ToolRequest: _TypeAlias = ToolRequest  # noqa: Y015
 class DelegateRequest(_message.Message):
     DESCRIPTOR: _descriptor.Descriptor
 
-    TASK_ID_FIELD_NUMBER: _builtins.int
     DESCRIPTION_FIELD_NUMBER: _builtins.int
-    task_id: _builtins.str
     description: _builtins.str
     def __init__(
         self,
         *,
-        task_id: _builtins.str = ...,
         description: _builtins.str = ...,
     ) -> None: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["description", b"description", "task_id", b"task_id"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["description", b"description"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
 
 Global___DelegateRequest: _TypeAlias = DelegateRequest  # noqa: Y015

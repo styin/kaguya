@@ -122,10 +122,13 @@ impl ListenerClient {
                     }
                     Some(proto::listener_output::Event::FinalTranscript(t)) => {
                         debug!(text = %t.text, "Listener → P1: final_transcript");
+                        let source_timestamp_ms =
+                            (output.timestamp_ms != 0).then_some(output.timestamp_ms);
                         let _ = p1_tx
                             .send(InputEvent::FinalTranscript {
                                 text: t.text,
                                 confidence: t.confidence,
+                                source_timestamp_ms,
                             })
                             .await;
                     }

@@ -95,13 +95,13 @@ def _assemble_prompt(
         system_sections.append("\n".join(context_lines))
 
     # 6. Memory
-    if ctx.memory_contents:
-        system_sections.append(f"Memory:\n{ctx.memory_contents.strip()}")
+    if persona.memory_md:
+        system_sections.append(f"Memory:\n{persona.memory_md.strip()}")
 
     # 7. Retrieval results
     if ctx.retrieval_results:
         retrieval_text = "Relevant context retrieved from memory:\n" + "\n".join(
-            f"  [{r.source}] {r.content}" for r in ctx.retrieval_results
+            f"  [{r.retriever}] {r.content}" for r in ctx.retrieval_results
         )
         system_sections.append(retrieval_text)
 

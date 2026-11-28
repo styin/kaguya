@@ -3,9 +3,9 @@
 //!
 //! The Gateway owns the main event loop, conversation state, priority-ordered
 //! input stream, and gRPC/WebSocket client connections to adjacent processes
-//! (Talker, Listener, Reasoner). It owns persona/history/RAG and direct file-tool
-//! access. Voice inference belongs to Talker; process and sandbox resource
-//! ownership belongs to Supervisor.
+//! (Talker, Listener, Reasoner). It owns persona, durable SQLite conversation
+//! storage, RAG, and direct file-tool access. Voice inference belongs to
+//! Talker; process and sandbox resource ownership belongs to Supervisor.
 //!
 //! # Module layout
 //!
@@ -14,6 +14,7 @@
 //! - [`core`] — Conversation state, priority input stream, and output routing.
 //! - [`lifecycle`] — Task supervision, connection readiness, and reconnect policies.
 //! - [`services`] — Inbound gRPC/WebSocket servers the Gateway exposes.
+//! - [`storage`] — Shared SQLite schema initializer, prefixed UUIDv7 IDs, and event store.
 //! - [`config`] — Gateway-local and runtime topology configuration.
 //! - [`instance`] — Durable instance identity, data paths, and lifecycle.
 //! - [`rag`] — Retrieval-augmented generation (embedding, retrieval, memory store).
@@ -29,6 +30,7 @@ pub mod instance;
 pub mod lifecycle;
 pub mod rag;
 pub mod sandbox;
+pub mod storage;
 pub mod telemetry;
 pub mod tools;
 
@@ -44,7 +46,6 @@ pub mod clients {
 /// Conversation state, priority input stream, and output routing.
 pub mod core {
     pub mod context;
-    pub mod history;
     pub mod input_stream;
     pub mod narration;
     pub mod output;

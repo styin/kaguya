@@ -14,7 +14,6 @@ use crate::clients::audio_sink::ListenerAudioSink;
 use crate::clients::reasoner::ReasonerManager;
 use crate::clients::talker::TalkerClient;
 use crate::config::GatewayConfig;
-use crate::core::history::History;
 use crate::core::input_stream;
 use crate::core::narration::NarrationFilter;
 use crate::core::output::OutputManager;
@@ -29,6 +28,7 @@ use crate::sandbox::SandboxClient;
 use crate::services::control::ControlServiceImpl;
 #[cfg(feature = "dev-console")]
 use crate::services::endpoint;
+use crate::storage::{events::EventStore, KaguyaDb};
 use crate::telemetry::TelemetryClient;
 use crate::tools::ToolRegistry;
 use kaguya_protocol::proto;
@@ -64,9 +64,21 @@ pub async fn run(
     });
 
     // ── Components ──
-    let history = History::new(config.history.max_recent_messages);
+    let db = KaguyaDb::open(&instance_lease.paths.rag_db)?;
+    let event_store = Arc::new(EventStore::new(
+        db.clone(),
+        scope.session_id().to_string(),
+        config.history.max_recent_messages,
+    ));
+    let abandoned = event_store.abandon_in_flight_records().await?;
+    if abandoned > 0 {
+        warn!(
+            abandoned,
+            "marked leftover in-flight records as abandoned on startup"
+        );
+    }
     let persona = Persona::load(&config.files.soul_path, &config.files.identity_path).await?;
-    let rag_engine = RagEngine::new(&config.rag, &instance_lease.paths.rag_db)?;
+    let rag_engine = RagEngine::with_db(&config.rag, db)?;
     let rag_embedder = rag_engine.embedder.clone();
     let rag: Arc<dyn RagCapability> = Arc::new(rag_engine);
     let task_spawner = lifecycle.spawner();
@@ -309,7 +321,7 @@ pub async fn run(
     let session = SessionState::new(last_memory_md);
     let pipeline = PipelineComponents {
         talker: &talker,
-        history: &history,
+        event_store: &event_store,
         output: &output,
         tools: &tools,
         reasoner: &reasoner,

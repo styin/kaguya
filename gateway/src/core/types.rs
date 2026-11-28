@@ -21,9 +21,11 @@ pub enum InputEvent {
     FinalTranscript {
         text: String,
         confidence: f32,
+        source_timestamp_ms: Option<i64>,
     },
     TextCommand {
         text: String,
+        client_msg_id: Option<String>,
     },
 
     VadSpeechStart,
@@ -55,6 +57,7 @@ pub enum InputEvent {
 
     SilenceExceeded {
         duration: Duration,
+        tier: &'static str,
     },
 
     Telemetry {
@@ -65,6 +68,7 @@ pub enum InputEvent {
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveTask {
     pub task_id: String,
+    pub generation_id: String,
     pub description: String,
 }
 
@@ -104,6 +108,19 @@ pub enum DispatchKind {
 }
 
 impl DispatchKind {
+    /// Derive the dispatch kind from an authoritative trigger record's `kind`.
+    pub fn from_trigger_kind(kind: &str) -> Option<Self> {
+        match kind {
+            "user_input" => Some(Self::UserIntent),
+            "tool_result" => Some(Self::ToolResult),
+            "reasoner_step" => Some(Self::ReasonerNarration),
+            "reasoner_result" => Some(Self::ReasonerResult),
+            "reasoner_failure" => Some(Self::ReasonerFailure),
+            "silence_trigger" => Some(Self::Silence),
+            _ => None,
+        }
+    }
+
     /// Should the post-response RAG memory write run for this dispatch kind?
     /// Only `UserIntent` rounds carry a fresh (user, assistant) pair that
     /// makes sense to persist as a memory.

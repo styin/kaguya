@@ -174,10 +174,15 @@ async fn handle_text_message(json: &str, state: &EndpointState) {
     match parsed.get("type").and_then(|t| t.as_str()) {
         Some("text") => {
             if let Some(c) = parsed.get("content").and_then(|c| c.as_str()) {
+                let client_msg_id = parsed
+                    .get("client_msg_id")
+                    .and_then(|id| id.as_str())
+                    .map(String::from);
                 let _ = state
                     .p1_tx
                     .send(InputEvent::TextCommand {
                         text: c.to_string(),
+                        client_msg_id,
                     })
                     .await;
             }

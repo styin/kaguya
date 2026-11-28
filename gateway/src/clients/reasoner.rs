@@ -16,6 +16,7 @@ use kaguya_protocol::session_scope::SessionScope;
 
 struct Agent {
     task_id: String,
+    generation_id: String,
     description: String,
     cancel: CancellationToken,
 }
@@ -66,6 +67,7 @@ impl ReasonerManager {
 
     pub async fn start(
         &self,
+        generation_id: String,
         task_id: String,
         description: String,
         p3_tx: mpsc::Sender<InputEvent>,
@@ -77,6 +79,7 @@ impl ReasonerManager {
             task_id.clone(),
             Agent {
                 task_id: task_id.clone(),
+                generation_id,
                 description: description.clone(),
                 cancel,
             },
@@ -328,6 +331,7 @@ impl ReasonerManager {
             .values()
             .map(|a| ActiveTask {
                 task_id: a.task_id.clone(),
+                generation_id: a.generation_id.clone(),
                 description: a.description.clone(),
             })
             .collect()
@@ -368,7 +372,12 @@ mod tests {
         let (p3_tx, mut p3_rx) = mpsc::channel(4);
 
         reasoner
-            .start("task-1".into(), "test unavailable reasoner".into(), p3_tx)
+            .start(
+                "gen-1".into(),
+                "task-1".into(),
+                "test unavailable reasoner".into(),
+                p3_tx,
+            )
             .await;
         let event = tokio::time::timeout(Duration::from_secs(1), p3_rx.recv())
             .await
@@ -404,7 +413,12 @@ mod tests {
         );
         let (tx, mut rx) = mpsc::channel(2);
         reasoner
-            .start("task-1".into(), "cancelled request".into(), tx)
+            .start(
+                "gen-1".into(),
+                "task-1".into(),
+                "cancelled request".into(),
+                tx,
+            )
             .await;
         reasoner.cancel_all().await;
         assert!(tokio::time::timeout(Duration::from_secs(1), rx.recv())
@@ -517,7 +531,12 @@ mod tests {
         );
         let (p3_tx, mut p3_rx) = mpsc::channel(4);
         reasoner
-            .start("task-1".into(), "test scoped delegation".into(), p3_tx)
+            .start(
+                "gen-1".into(),
+                "task-1".into(),
+                "test scoped delegation".into(),
+                p3_tx,
+            )
             .await;
         let started = tokio::time::timeout(Duration::from_secs(3), calls_rx.recv())
             .await
@@ -581,7 +600,12 @@ mod tests {
             );
             let (tx, mut rx) = mpsc::channel(4);
             reasoner
-                .start("task-1".into(), "test stream failure".into(), tx)
+                .start(
+                    "gen-1".into(),
+                    "task-1".into(),
+                    "test stream failure".into(),
+                    tx,
+                )
                 .await;
             if let Some(gate) = pending_headers {
                 tokio::time::timeout(Duration::from_secs(3), calls_rx.recv())

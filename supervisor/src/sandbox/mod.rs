@@ -440,6 +440,7 @@ impl SandboxProvider {
                         instance_id: Some(scope.instance_id().to_string()),
                         session_id: Some(scope.session_id().to_string()),
                         allocation_id: Some(allocation_id),
+                        ..TelemetryCorrelation::default()
                     },
                     None,
                     Some(request_id.to_string()),

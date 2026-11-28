@@ -6,6 +6,8 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::info;
 
+use crate::storage::KaguyaDb;
+
 /// Tokenize a raw user query into an FTS5-safe MATCH expression.
 ///
 /// FTS5's MATCH language treats `:`, `"`, `+`, `-`, `(`, `)`, `*`, `^` and
@@ -35,7 +37,6 @@ pub struct MemoryEntry {
     pub id: String,
     pub content: String,
     pub memory_type: MemoryType,
-    pub source: String,
     pub created_at: i64,
 }
 
@@ -77,70 +78,54 @@ pub struct RagStore {
 }
 
 impl RagStore {
+    pub fn from_db(db: KaguyaDb) -> Self {
+        Self {
+            conn: db.connection(),
+        }
+    }
+
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let p = path.as_ref();
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let conn = Connection::open(p)?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS memories (
-                id          TEXT PRIMARY KEY,
-                content     TEXT NOT NULL,
-                memory_type TEXT NOT NULL,
-                source      TEXT DEFAULT '',
-                created_at  INTEGER NOT NULL,
-                updated_at  INTEGER NOT NULL
-            );
-            CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-                content, memory_type,
-                content='memories', content_rowid='rowid',
-                tokenize='porter unicode61'
-            );
-            CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
-                INSERT INTO memories_fts(rowid, content, memory_type)
-                VALUES (new.rowid, new.content, new.memory_type);
-            END;
-            CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
-                INSERT INTO memories_fts(memories_fts, rowid, content, memory_type)
-                VALUES ('delete', old.rowid, old.content, old.memory_type);
-            END;
-            CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
-                INSERT INTO memories_fts(memories_fts, rowid, content, memory_type)
-                VALUES ('delete', old.rowid, old.content, old.memory_type);
-                INSERT INTO memories_fts(rowid, content, memory_type)
-                VALUES (new.rowid, new.content, new.memory_type);
-            END;
-            CREATE TABLE IF NOT EXISTS embeddings (
-                memory_id TEXT PRIMARY KEY REFERENCES memories(id),
-                vector    BLOB NOT NULL,
-                model     TEXT NOT NULL,
-                created_at INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS user_profile (
-                key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS projects (
-                name TEXT PRIMARY KEY, description TEXT DEFAULT '',
-                metadata TEXT DEFAULT '{}', updated_at INTEGER NOT NULL
-            );",
-        )?;
+        let db = KaguyaDb::open(p)?;
         info!("RAG store opened: {}", p.display());
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-        })
+        Ok(Self::from_db(db))
+    }
+
+    pub fn open_in_memory() -> anyhow::Result<Self> {
+        Ok(Self::from_db(KaguyaDb::open_in_memory()?))
     }
 
     pub async fn insert_memory(&self, entry: &MemoryEntry) -> anyhow::Result<()> {
-        let conn = self.conn.lock().await;
+        self.insert_memory_with_sources(entry, &[]).await
+    }
+
+    pub async fn insert_memory_with_sources(
+        &self,
+        entry: &MemoryEntry,
+        source_record_ids: &[String],
+    ) -> anyhow::Result<()> {
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction()?;
         let now = chrono::Utc::now().timestamp_millis();
-        conn.execute(
-            "INSERT OR REPLACE INTO memories (id, content, memory_type, source, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![entry.id, entry.content, entry.memory_type.as_str(),
-                    entry.source, entry.created_at, now],
+        tx.execute(
+            "INSERT OR REPLACE INTO memories (id, content, memory_type, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                entry.id,
+                entry.content,
+                entry.memory_type.as_str(),
+                entry.created_at,
+                now
+            ],
         )?;
+        for record_id in source_record_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO memory_sources (memory_id, record_id)
+                 VALUES (?1, ?2)",
+                params![entry.id, record_id],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -227,15 +212,14 @@ impl RagStore {
     pub async fn get_memory(&self, id: &str) -> Option<MemoryEntry> {
         let conn = self.conn.lock().await;
         conn.query_row(
-            "SELECT id, content, memory_type, source, created_at FROM memories WHERE id = ?1",
+            "SELECT id, content, memory_type, created_at FROM memories WHERE id = ?1",
             params![id],
             |row| {
                 Ok(MemoryEntry {
                     id: row.get(0)?,
                     content: row.get(1)?,
                     memory_type: MemoryType::from_str(&row.get::<_, String>(2)?),
-                    source: row.get(3)?,
-                    created_at: row.get(4)?,
+                    created_at: row.get(3)?,
                 })
             },
         )
@@ -346,7 +330,6 @@ mod tests {
             id: uuid::Uuid::new_v4().to_string(),
             content: content.to_string(),
             memory_type: mem_type,
-            source: "test".to_string(),
             created_at: chrono::Utc::now().timestamp_millis(),
         }
     }

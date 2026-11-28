@@ -7,17 +7,17 @@
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, RwLock};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::capabilities::RagCapability;
 use crate::clients::reasoner::ReasonerManager;
 use crate::clients::talker::TalkerClient;
 use crate::core::context;
-use crate::core::history::History;
 use crate::core::output::OutputManager;
 use crate::core::persona::Persona;
 use crate::core::silence::SilenceTimers;
 use crate::core::types::InputEvent;
+use crate::storage::events::EventStore;
 use crate::tools::ToolRegistry;
 use kaguya_protocol::proto;
 
@@ -28,7 +28,7 @@ use super::types::{PipelineAction, SessionState};
 /// [`ActionExecutor`] instances per select-branch via [`executor()`](Self::executor).
 pub struct PipelineComponents<'a> {
     pub talker: &'a TalkerClient,
-    pub history: &'a History,
+    pub event_store: &'a Arc<EventStore>,
     pub output: &'a OutputManager,
     pub tools: &'a ToolRegistry,
     pub reasoner: &'a ReasonerManager,
@@ -48,7 +48,7 @@ impl<'a> PipelineComponents<'a> {
     {
         ActionExecutor {
             talker: self.talker,
-            history: self.history,
+            event_store: self.event_store,
             output: self.output,
             tools: self.tools,
             reasoner: self.reasoner,
@@ -67,7 +67,7 @@ impl<'a> PipelineComponents<'a> {
 /// Produced by [`PipelineComponents::executor()`] per select-branch.
 pub struct ActionExecutor<'a> {
     pub talker: &'a TalkerClient,
-    pub history: &'a History,
+    pub event_store: &'a Arc<EventStore>,
     pub output: &'a OutputManager,
     pub tools: &'a ToolRegistry,
     pub reasoner: &'a ReasonerManager,
@@ -91,12 +91,16 @@ impl<'a> ActionExecutor<'a> {
     async fn execute_one(&mut self, action: PipelineAction) {
         match action {
             // ── Talker dispatch ──
-            PipelineAction::DispatchTalker { context, kind } => {
+            PipelineAction::DispatchTalker {
+                context,
+                kind,
+                trigger_ids,
+            } => {
                 let generation_id = context.generation_id.clone();
                 debug!(?kind, %generation_id, "executor: dispatching Talker");
                 let token = self
                     .talker
-                    .dispatch(context, self.talker_output_tx.clone())
+                    .dispatch(context, trigger_ids, self.talker_output_tx.clone())
                     .await;
                 self.state.active_gen = Some(token);
                 self.state.active_generation_id = Some(generation_id);
@@ -137,39 +141,25 @@ impl<'a> ActionExecutor<'a> {
                 self.output.send_user_input(&text);
             }
 
-            // ── History ──
-            PipelineAction::AppendUserHistory { text } => {
-                self.history.append_user(&text).await;
-            }
-
-            PipelineAction::AppendAssistantHistory { text } => {
-                self.history.append_assistant(&text).await;
-            }
-
-            PipelineAction::AppendAssistantPartialHistory { spoken_text } => {
-                self.history.append_assistant_partial(&spoken_text).await;
-            }
-
-            PipelineAction::AppendToolResultHistory { tool_name, content } => {
-                self.history.append_tool_result(&tool_name, &content).await;
-            }
-
             // ── Tool / Reasoner dispatch ──
             PipelineAction::DispatchTool {
+                generation_id,
                 request_id,
                 tool_name,
                 args_json,
             } => {
+                debug!(%generation_id, %request_id, %tool_name, "executor: dispatching tool");
                 self.tools
                     .dispatch(request_id, tool_name, args_json, self.p3_tx.clone());
             }
 
             PipelineAction::StartReasoner {
+                generation_id,
                 task_id,
                 description,
             } => {
                 self.reasoner
-                    .start(task_id, description, self.p3_tx.clone())
+                    .start(generation_id, task_id, description, self.p3_tx.clone())
                     .await;
             }
 
@@ -177,10 +167,10 @@ impl<'a> ActionExecutor<'a> {
             PipelineAction::EvaluateAndStoreMemory {
                 user_input,
                 assistant_response,
-                generation_id,
+                source_record_ids,
             } => {
                 self.rag
-                    .evaluate_and_store(&user_input, &assistant_response, &generation_id)
+                    .evaluate_and_store(&user_input, &assistant_response, &source_record_ids)
                     .await;
             }
 
@@ -201,14 +191,12 @@ impl<'a> ActionExecutor<'a> {
 
             PipelineAction::PrefillCache => {
                 let tasks = self.reasoner.active_tasks().await;
-                let pctx = context::for_prefill(
-                    self.history,
-                    &self.state.last_memory_md,
-                    self.tools,
-                    &tasks,
-                )
-                .await;
-                self.talker.prefill_cache(pctx).await;
+                match context::for_prefill(self.event_store, self.tools, &tasks).await {
+                    Ok(pctx) => self.talker.prefill_cache(pctx).await,
+                    Err(error) => {
+                        warn!(%error, "skipping speculative prefill due to storage error")
+                    }
+                }
             }
 
             // ── Silence ──

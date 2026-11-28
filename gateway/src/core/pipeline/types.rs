@@ -7,6 +7,7 @@
 use tokio_util::sync::CancellationToken;
 
 use crate::core::types::DispatchKind;
+use crate::storage::events::TriggerRef;
 use kaguya_protocol::proto;
 
 /// Mutable session state shared between the orchestrator, handlers,
@@ -15,17 +16,24 @@ use kaguya_protocol::proto;
 pub struct SessionState {
     /// Opaque, non-empty identifier of the active Talker generation, if any.
     pub active_generation_id: Option<String>,
+    /// Trigger records that initiated the active generation.
+    pub active_generation_triggers: Vec<TriggerRef>,
+    /// Normalized emotion tags emitted during the active generation.
+    pub active_generation_emotions: Vec<String>,
+    /// Derived memory IDs injected into the active generation's prompt.
+    pub active_generation_retrieved_memory_ids: Vec<String>,
+    /// `(spoken_text, unspoken_text)` captured if the active generation received `BargeInAck`.
+    pub active_generation_barge_in: Option<(String, String)>,
+    /// Interruption cause captured for the active generation, if any.
+    pub active_generation_interrupt_reason: Option<String>,
+    /// Most recently completed (non-interrupted) generation ID, for silence trigger attribution.
+    pub last_completed_generation_id: Option<String>,
     /// Cancellation token for the active Talker generation, if any.
     pub active_gen: Option<CancellationToken>,
     /// Cancellation token for the active silence timer cascade, if any.
     pub active_silence: Option<CancellationToken>,
     /// Accumulated sentence text from the current response stream.
     pub current_response: String,
-    /// Generation ID of the most recent user-intent dispatch.
-    pub last_user_generation_id: String,
-    /// What kind of round triggered the active dispatch.
-    /// Read on `ResponseComplete` to gate memory persistence.
-    pub current_dispatch_kind: Option<DispatchKind>,
     /// Last exported memory markdown, used to detect changes for persona push.
     pub last_memory_md: String,
 }
@@ -35,11 +43,15 @@ impl SessionState {
     pub fn new(initial_memory_md: String) -> Self {
         Self {
             active_generation_id: None,
+            active_generation_triggers: Vec::new(),
+            active_generation_emotions: Vec::new(),
+            active_generation_retrieved_memory_ids: Vec::new(),
+            active_generation_barge_in: None,
+            active_generation_interrupt_reason: None,
+            last_completed_generation_id: None,
             active_gen: None,
             active_silence: None,
             current_response: String::new(),
-            last_user_generation_id: String::new(),
-            current_dispatch_kind: None,
             last_memory_md: initial_memory_md,
         }
     }
@@ -55,10 +67,16 @@ impl SessionState {
     }
 
     /// Transition session state to a newly dispatched generation, cancelling any prior one.
-    pub fn begin_generation(&mut self, generation_id: String, kind: DispatchKind) {
+    pub fn begin_generation(
+        &mut self,
+        generation_id: String,
+        triggers: Vec<TriggerRef>,
+        retrieved_memory_ids: Vec<String>,
+    ) {
         self.cancel_active_gen();
         self.active_generation_id = Some(generation_id);
-        self.current_dispatch_kind = Some(kind);
+        self.active_generation_triggers = triggers;
+        self.active_generation_retrieved_memory_ids = retrieved_memory_ids;
     }
 
     /// Cancel and clear the active Talker generation state, if any.
@@ -67,7 +85,11 @@ impl SessionState {
             t.cancel();
         }
         self.active_generation_id = None;
-        self.current_dispatch_kind = None;
+        self.active_generation_triggers.clear();
+        self.active_generation_emotions.clear();
+        self.active_generation_retrieved_memory_ids.clear();
+        self.active_generation_barge_in = None;
+        self.active_generation_interrupt_reason = None;
         self.current_response.clear();
     }
 
@@ -91,6 +113,7 @@ pub enum PipelineAction {
     DispatchTalker {
         context: proto::GenerationStart,
         kind: DispatchKind,
+        trigger_ids: Vec<String>,
     },
     /// Interrupt the specified active generation stream.
     BargeIn {
@@ -113,44 +136,30 @@ pub enum PipelineAction {
         generation_id: String,
         was_interrupted: bool,
     },
-    /// Echo voice transcript to WebSocket clients.
+    /// Echo user input to WebSocket clients.
     SendUserInput {
         text: String,
     },
 
-    // ── History ──
-    AppendUserHistory {
-        text: String,
-    },
-    AppendAssistantHistory {
-        text: String,
-    },
-    /// Record what was spoken before a barge-in interruption.
-    AppendAssistantPartialHistory {
-        spoken_text: String,
-    },
-    AppendToolResultHistory {
-        tool_name: String,
-        content: String,
-    },
-
     // ── Tool / Reasoner ──
     DispatchTool {
+        generation_id: String,
         request_id: String,
         tool_name: String,
         args_json: String,
     },
     StartReasoner {
+        generation_id: String,
         task_id: String,
         description: String,
     },
 
     // ── Post-response ──
-    /// Persist a (user, assistant) memory pair via RAG.
+    /// Persist a (user, assistant) memory pair via RAG linked to authoritative source records.
     EvaluateAndStoreMemory {
         user_input: String,
         assistant_response: String,
-        generation_id: String,
+        source_record_ids: Vec<String>,
     },
     /// Push updated persona to Talker if memory changed since last response.
     UpdatePersonaIfChanged,
@@ -173,8 +182,8 @@ mod tests {
         assert!(state.active_generation_id.is_none());
         assert!(!state.is_generating());
         assert!(state.current_response.is_empty());
-        assert!(state.last_user_generation_id.is_empty());
-        assert!(state.current_dispatch_kind.is_none());
+        assert!(state.active_generation_triggers.is_empty());
+        assert!(state.last_completed_generation_id.is_none());
     }
 
     #[test]
@@ -182,7 +191,7 @@ mod tests {
         let mut state = SessionState::new(String::new());
         assert!(!state.is_generating());
 
-        state.active_generation_id = Some("gen-1".into());
+        state.active_generation_id = Some("gen_1".into());
         assert!(state.is_generating());
 
         state.active_generation_id = None;
@@ -194,7 +203,7 @@ mod tests {
     fn is_active_generation_treats_id_as_opaque_non_empty_string() {
         let mut state = SessionState::new(String::new());
         assert!(!state.is_active_generation(""));
-        assert!(!state.is_active_generation("gen-1"));
+        assert!(!state.is_active_generation("gen_1"));
 
         state.active_generation_id = Some("opaque/id:42".into());
         assert!(state.is_active_generation("opaque/id:42"));
@@ -211,16 +220,25 @@ mod tests {
         let old_token = CancellationToken::new();
         let old_child = old_token.clone();
         state.active_gen = Some(old_token);
-        state.active_generation_id = Some("gen-1".into());
+        state.active_generation_id = Some("gen_1".into());
         state.current_response = "partial".into();
-        state.current_dispatch_kind = Some(DispatchKind::Silence);
+        state.active_generation_emotions.push("joy".into());
 
-        state.begin_generation("gen-2".into(), DispatchKind::UserIntent);
+        state.begin_generation(
+            "gen_2".into(),
+            vec![TriggerRef {
+                id: "inp_1".into(),
+                kind: "user_input".into(),
+            }],
+            vec!["mem_1".into()],
+        );
 
         assert!(old_child.is_cancelled());
         assert!(state.active_gen.is_none());
-        assert_eq!(state.active_generation_id.as_deref(), Some("gen-2"));
-        assert_eq!(state.current_dispatch_kind, Some(DispatchKind::UserIntent));
+        assert_eq!(state.active_generation_id.as_deref(), Some("gen_2"));
+        assert_eq!(state.active_generation_triggers.len(), 1);
+        assert_eq!(state.active_generation_retrieved_memory_ids, vec!["mem_1"]);
+        assert!(state.active_generation_emotions.is_empty());
         assert!(state.current_response.is_empty());
     }
 
@@ -230,15 +248,18 @@ mod tests {
         let token = CancellationToken::new();
         let child = token.clone();
         state.active_gen = Some(token);
-        state.active_generation_id = Some("gen-1".into());
-        state.current_dispatch_kind = Some(DispatchKind::UserIntent);
+        state.active_generation_id = Some("gen_1".into());
         state.current_response = "partial".into();
+        state.active_generation_triggers.push(TriggerRef {
+            id: "inp_1".into(),
+            kind: "user_input".into(),
+        });
 
         state.cancel_active_gen();
 
         assert!(state.active_gen.is_none());
         assert!(state.active_generation_id.is_none());
-        assert!(state.current_dispatch_kind.is_none());
+        assert!(state.active_generation_triggers.is_empty());
         assert!(state.current_response.is_empty());
         assert!(child.is_cancelled());
     }
@@ -246,7 +267,7 @@ mod tests {
     #[test]
     fn cancel_active_gen_noop_when_none() {
         let mut state = SessionState::new(String::new());
-        state.cancel_active_gen(); // should not panic
+        state.cancel_active_gen();
         assert!(state.active_gen.is_none());
     }
 

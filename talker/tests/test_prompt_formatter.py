@@ -13,14 +13,15 @@ def test_prompt_snapshot_contains_cached_persona_history_tools_memory_and_retrie
             kaguya_pb2.ChatMessage(role=kaguya_pb2.ROLE_ASSISTANT, content="Hi there!"),
         ],
         tools=[kaguya_pb2.ToolDefinition(name="web_fetch", description="Fetch a URL")],
-        memory_contents="User prefers concise responses.",
         active_tasks=[kaguya_pb2.ActiveTask(task_id="task-1", description="Research")],
         retrieval_results=[
-            kaguya_pb2.RetrievalResult(source="bm25", content="Retrieved fact")
+            kaguya_pb2.RetrievalResult(retriever="bm25", content="Retrieved fact")
         ],
     )
     persona = kaguya_pb2.PersonaConfig(
-        soul_md="You are Kaguya.", identity_md="Be concise."
+        soul_md="You are Kaguya.",
+        identity_md="Be concise.",
+        memory_md="User prefers concise responses.",
     )
     start = kaguya_pb2.GenerationStart(
         generation_id="generation-1",
@@ -106,8 +107,8 @@ def test_typed_trigger_preserves_rendering(field, trigger, role, text):
 
 def test_prefill_renders_snapshot_without_synthetic_generation_or_trigger():
     prompt = assemble_prompt(
-        kaguya_pb2.PromptContext(memory_contents="Shared memory"),
-        kaguya_pb2.PersonaConfig(soul_md="Cached persona"),
+        kaguya_pb2.PromptContext(),
+        kaguya_pb2.PersonaConfig(soul_md="Cached persona", memory_md="Shared memory"),
     )
     assert "Shared memory" in prompt
     assert "Cached persona" in prompt

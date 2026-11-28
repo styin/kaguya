@@ -24,9 +24,13 @@ pub struct TelemetryEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allocation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub generation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
     #[serde(default)]
     pub fields: serde_json::Value,
 }
@@ -39,8 +43,10 @@ pub struct IncomingTelemetryEvent {
     pub instance_id: Option<String>,
     pub session_id: Option<String>,
     pub allocation_id: Option<String>,
+    pub input_id: Option<String>,
     pub generation_id: Option<String>,
     pub request_id: Option<String>,
+    pub task_id: Option<String>,
     #[serde(default)]
     pub fields: serde_json::Value,
 }
@@ -50,6 +56,8 @@ pub struct TelemetryCorrelation {
     pub instance_id: Option<String>,
     pub session_id: Option<String>,
     pub allocation_id: Option<String>,
+    pub input_id: Option<String>,
+    pub task_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -146,6 +154,8 @@ impl TelemetryHub {
                 instance_id: incoming.instance_id,
                 session_id: incoming.session_id,
                 allocation_id: incoming.allocation_id,
+                input_id: incoming.input_id,
+                task_id: incoming.task_id,
             },
             incoming.generation_id,
             incoming.request_id,
@@ -194,8 +204,10 @@ impl TelemetryHub {
             instance_id: correlation.instance_id,
             session_id: correlation.session_id,
             allocation_id: correlation.allocation_id,
+            input_id: correlation.input_id,
             generation_id,
             request_id,
+            task_id: correlation.task_id,
             fields,
         };
 

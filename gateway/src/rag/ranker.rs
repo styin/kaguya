@@ -1,7 +1,7 @@
 //! Reciprocal Rank Fusion (RRF) — merges rankings from multiple retrieval sources.
 //! The denominator offset is supplied by Gateway configuration.
 
-use kaguya_protocol::proto;
+use crate::capabilities::rag::RetrievedMemory;
 use std::collections::HashMap;
 
 pub struct RankedItem {
@@ -12,16 +12,16 @@ pub struct RankedItem {
 pub fn reciprocal_rank_fusion(
     sources: Vec<(&str, Vec<RankedItem>)>,
     k: f64,
-) -> Vec<proto::RetrievalResult> {
+) -> Vec<RetrievedMemory> {
     let mut scores: HashMap<String, (f64, String, String)> = HashMap::new();
 
-    for (source_name, items) in sources {
+    for (retriever_name, items) in sources {
         for (rank, item) in items.iter().enumerate() {
             let rrf = 1.0 / (k + rank as f64 + 1.0);
             let entry = scores.entry(item.id.clone()).or_insert((
                 0.0,
                 item.content.clone(),
-                source_name.to_string(),
+                retriever_name.to_string(),
             ));
             entry.0 += rrf;
         }
@@ -29,10 +29,10 @@ pub fn reciprocal_rank_fusion(
 
     let mut results: Vec<_> = scores
         .into_iter()
-        .map(|(id, (score, content, source))| proto::RetrievalResult {
+        .map(|(id, (score, content, retriever))| RetrievedMemory {
             id,
             content,
-            source,
+            retriever,
             score: score as f32,
         })
         .collect();
