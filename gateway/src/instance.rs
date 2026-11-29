@@ -727,7 +727,9 @@ mod tests {
     #[tokio::test]
     async fn fork_instance_rebinds_event_records_session_id_and_preserves_soft_delete() {
         use crate::rag::store::{MemoryEntry, MemoryType, RagStore};
-        use crate::storage::events::{EventStore, UserInputChannel, OUTCOME_COMPLETED};
+        use crate::storage::events::{
+            EventOutcome, EventStore, GenerationCompletion, UserInputChannel,
+        };
         use crate::storage::KaguyaDb;
 
         let root = std::env::temp_dir().join(format!("kaguya-fork-events-{}", Uuid::new_v4()));
@@ -755,15 +757,15 @@ mod tests {
                 .await
                 .unwrap();
             store
-                .complete_generation(
-                    &gen_rec.id,
-                    Some("Noted your Rust preference."),
-                    OUTCOME_COMPLETED,
-                    None,
-                    None,
-                    &[],
-                    &[],
-                )
+                .complete_generation(&GenerationCompletion {
+                    generation_id: gen_rec.id.clone(),
+                    outcome: EventOutcome::Completed,
+                    content: Some("Noted your Rust preference.".into()),
+                    unspoken_text: None,
+                    interrupt_reason: None,
+                    emotions: vec![],
+                    retrieved_memory_ids: vec![],
+                })
                 .await
                 .unwrap();
             rag.insert_memory_with_sources(

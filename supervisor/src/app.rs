@@ -29,7 +29,7 @@ use crate::process::{
     ManagedProcessSnapshot, ManagedProcessStatus,
 };
 use crate::sandbox::{SandboxManager, SandboxProvider};
-use crate::telemetry::TelemetryHub;
+use crate::telemetry::{TelemetryCorrelation, TelemetryHub};
 use kaguya_protocol::session_scope::SessionScope;
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -155,7 +155,8 @@ pub struct GatewayConnectionStatus {
 
 impl SupervisorApp {
     /// `scope` is the instance/session pair from the selected manifest.
-    pub fn new(resolved: ResolvedRuntimeConfig, scope: SessionScope) -> anyhow::Result<Self> {
+    pub fn new(mut resolved: ResolvedRuntimeConfig, scope: SessionScope) -> anyhow::Result<Self> {
+        resolved.config.set_instance_session(scope);
         let manager = SandboxManager::from_config(&resolved.config.sandbox)?;
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(3))
@@ -518,16 +519,12 @@ impl SupervisorApp {
             }));
         }
         for fields in samples {
-            self.telemetry
-                .emit(
-                    "supervisor",
-                    "process.resource.sample",
-                    None,
-                    None,
-                    None,
-                    fields,
-                )
-                .await;
+            self.telemetry.emit(
+                "supervisor",
+                "process.resource.sample",
+                TelemetryCorrelation::for_scope(self.scope),
+                fields,
+            );
         }
     }
 
@@ -904,6 +901,50 @@ mod tests {
             .require_scope(&instance, &uuid::Uuid::new_v4().to_string())
             .is_err());
         assert!(app.require_scope("invalid", &session).is_err());
+    }
+
+    #[tokio::test]
+    async fn new_pins_child_scope_and_resource_samples_carry_scope_correlation() {
+        let command = if cfg!(windows) {
+            "powershell -NoProfile -Command Start-Sleep -Seconds 5"
+        } else {
+            "sleep 5"
+        };
+        let app = test_app(test_spec(command.to_string(), RestartPolicy::Never));
+        let scope = app.scope();
+        {
+            let inner = app.inner.lock().await;
+            let env = &inner.processes["test"].spec.env;
+            assert_eq!(
+                env.get("KAGUYA_INSTANCE_ID").map(String::as_str),
+                Some(scope.instance_id().to_string().as_str())
+            );
+            assert_eq!(
+                env.get("KAGUYA_SESSION_ID").map(String::as_str),
+                Some(scope.session_id().to_string().as_str())
+            );
+        }
+
+        app.start_process("test")
+            .await
+            .expect("process should start");
+        let mut system = System::new();
+        app.emit_process_resource_samples(&mut system).await;
+        app.stop_process("test").await.expect("process should stop");
+
+        let events = app.telemetry().since(0);
+        let sample = events
+            .iter()
+            .find(|event| event.kind == "process.resource.sample")
+            .expect("process.resource.sample should be emitted");
+        assert_eq!(
+            sample.instance_id.as_deref(),
+            Some(scope.instance_id().to_string().as_str())
+        );
+        assert_eq!(
+            sample.session_id.as_deref(),
+            Some(scope.session_id().to_string().as_str())
+        );
     }
 
     fn test_spec(command: String, restart: RestartPolicy) -> ProcessSpec {

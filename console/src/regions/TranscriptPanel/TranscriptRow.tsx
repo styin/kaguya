@@ -1,16 +1,6 @@
 import { useEffect, useState } from "react";
 import type { GenerationEntry, TranscriptEntry } from "../../types";
-import { generationDurationMs } from "../../store";
-
-export function entryKey(entry: TranscriptEntry): string {
-  return entry.kind === "assistant"
-    ? `assistant:${entry.generation_id}`
-    : `user:${entry.input_id}`;
-}
-
-export function entryBody(entry: TranscriptEntry): string {
-  return entry.kind === "assistant" ? entry.sentences.map((s) => s.text).join(" ") : entry.text;
-}
+import { entryBody, entryKey, generationDurationMs } from "../../store";
 
 export function TranscriptRow({
   entry,
@@ -25,9 +15,9 @@ export function TranscriptRow({
   const selected = selectedKey === k;
   const dimmed = selectedKey !== null && !selected;
   const isUser = entry.kind === "user";
-  const streaming =
-    entry.kind === "assistant" && entry.complete_at === null && entry.outcome === null;
-  const interrupted = entry.kind === "assistant" && entry.interrupted;
+  const streaming = entry.kind === "assistant" && entry.completion === null;
+  const outcome = entry.kind === "assistant" ? entry.completion?.outcome ?? null : null;
+  const abnormal = outcome !== null && outcome !== "completed";
   const ts = isUser ? entry.ts : entry.started_at;
 
   const cls =
@@ -42,7 +32,7 @@ export function TranscriptRow({
       <div className="stripes">
         {streaming ? (
           <span className="stripe live" />
-        ) : interrupted ? (
+        ) : abnormal ? (
           <span className="stripe interrupted" />
         ) : (
           <span className="stripe quiet" />
@@ -60,13 +50,9 @@ export function TranscriptRow({
           )}
           <span className="entry-tags">
             {streaming && <span className="tag live">live</span>}
-            {interrupted && <span className="tag interrupted">interrupted</span>}
-            {!isUser && entry.outcome === "abandoned" && (
-              <span className="tag interrupted">abandoned</span>
-            )}
-            {!isUser && entry.outcome === "failed" && (
-              <span className="tag interrupted">failed</span>
-            )}
+            {outcome === "interrupted" && <span className="tag interrupted">interrupted</span>}
+            {outcome === "abandoned" && <span className="tag interrupted">abandoned</span>}
+            {outcome === "failed" && <span className="tag interrupted">failed</span>}
           </span>
         </div>
         <div className={"entry-text" + (isUser ? " user" : "") + (streaming ? " streaming" : "")}>
@@ -96,7 +82,7 @@ function AssistantMeta({
   return (
     <div className="entry-meta-mini">
       <span>dur <b>{dur === null ? "—" : `${(dur / 1000).toFixed(2)}s`}</b></span>
-      <span>sent <b>{entry.sentences.length}{entry.complete_at === null ? "…" : ""}</b></span>
+      <span>sent <b>{entry.sentences.length}{entry.completion === null ? "…" : ""}</b></span>
       {entry.emotion && <span>emo <b>{entry.emotion}</b></span>}
       {triggerSummary && <span>trig <b>{triggerSummary}</b></span>}
     </div>

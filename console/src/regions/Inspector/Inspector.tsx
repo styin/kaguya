@@ -1,6 +1,5 @@
 import { useMemo } from "react";
-import { selectStreamingGeneration, selectTranscript, useStore } from "../../store";
-import { entryKey } from "../TranscriptPanel/TranscriptRow";
+import { entryKey, selectStreamingGeneration, selectTranscript, useStore } from "../../store";
 import { LiveMonitor } from "./LiveMonitor";
 import { EntryDetail } from "./EntryDetail";
 import "./inspector.css";
@@ -14,7 +13,7 @@ export function Inspector() {
   const latest = useMemo(() => {
     for (let i = entries.length - 1; i >= 0; i--) {
       const e = entries[i];
-      if (e.kind === "assistant" && e.complete_at !== null) return e;
+      if (e.kind === "assistant" && e.completion !== null) return e;
     }
     return null;
   }, [entries]);

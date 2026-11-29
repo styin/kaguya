@@ -13,26 +13,10 @@ use crate::core::types::{ActiveTask, DispatchKind};
 use crate::storage::events::{TriggerRecord, TriggerRef, UserInputChannel};
 use kaguya_protocol::proto;
 
-use super::types::{PipelineAction, SessionState};
+use super::types::{BargeInSnapshot, PipelineAction, SessionState};
 
 fn memory_ids(retrieval: &[RetrievedMemory]) -> Vec<String> {
     retrieval.iter().map(|r| r.id.clone()).collect()
-}
-
-pub(super) fn active_generation_snapshot(
-    state: &SessionState,
-    interrupted: bool,
-) -> (Option<String>, Option<String>) {
-    if interrupted {
-        if let Some((spoken, unspoken)) = &state.active_generation_barge_in {
-            return (
-                (!spoken.trim().is_empty()).then(|| spoken.trim().to_string()),
-                (!unspoken.trim().is_empty()).then(|| unspoken.trim().to_string()),
-            );
-        }
-    }
-    let acc = state.current_response.trim();
-    ((!acc.is_empty()).then(|| acc.to_string()), None)
 }
 
 /// Reset the response buffer and notify clients. Called on `ResponseStarted`.
@@ -40,14 +24,14 @@ pub fn handle_response_started(
     state: &mut SessionState,
     generation_id: &str,
 ) -> Vec<PipelineAction> {
-    if !state.is_active_generation(generation_id) {
+    let Some(active) = state.active_generation_mut(generation_id) else {
         return vec![];
-    }
-    state.current_response.clear();
+    };
+    active.response_text.clear();
     vec![PipelineAction::SendResponseStarted {
-        seq: state.active_generation_seq.unwrap_or(0),
+        seq: active.seq,
         generation_id: generation_id.to_string(),
-        triggered_by: state.active_generation_triggers.clone(),
+        triggered_by: active.triggers.clone(),
     }]
 }
 
@@ -57,11 +41,11 @@ pub fn handle_sentence(
     generation_id: &str,
     text: &str,
 ) -> Vec<PipelineAction> {
-    if !state.is_active_generation(generation_id) {
+    let Some(active) = state.active_generation_mut(generation_id) else {
         return vec![];
-    }
-    state.current_response.push_str(text);
-    state.current_response.push(' ');
+    };
+    active.response_text.push_str(text);
+    active.response_text.push(' ');
     vec![PipelineAction::SendSentence {
         generation_id: generation_id.to_string(),
         text: text.to_string(),
@@ -74,10 +58,10 @@ pub fn handle_emotion(
     generation_id: &str,
     emotion: &str,
 ) -> Vec<PipelineAction> {
-    if !state.is_active_generation(generation_id) {
+    let Some(active) = state.active_generation_mut(generation_id) else {
         return vec![];
-    }
-    state.active_generation_emotions.push(emotion.to_string());
+    };
+    active.emotions.push(emotion.to_string());
     vec![PipelineAction::SendEmotion {
         generation_id: generation_id.to_string(),
         emotion: emotion.to_string(),
@@ -131,12 +115,15 @@ pub fn handle_barge_in_ack(
     spoken_text: &str,
     unspoken_text: &str,
 ) -> Vec<PipelineAction> {
-    if !state.is_active_generation(generation_id) {
+    let Some(active) = state.active_generation_mut(generation_id) else {
         return vec![];
-    }
-    state.active_generation_barge_in = Some((spoken_text.to_string(), unspoken_text.to_string()));
-    if state.active_generation_interrupt_reason.is_none() {
-        state.active_generation_interrupt_reason = Some("vad_barge_in".into());
+    };
+    active.barge_in = Some(BargeInSnapshot {
+        spoken: spoken_text.to_string(),
+        unspoken: unspoken_text.to_string(),
+    });
+    if active.interrupt_reason.is_none() {
+        active.interrupt_reason = Some("vad_barge_in".into());
     }
     vec![]
 }
@@ -152,20 +139,19 @@ pub fn handle_response_complete(
     was_interrupted: bool,
     triggers: &[TriggerRecord],
 ) -> Vec<PipelineAction> {
-    if !state.is_active_generation(generation_id) {
+    let Some(active) = state.active_generation(generation_id) else {
         return vec![];
-    }
+    };
     let mut actions = Vec::new();
 
     if !was_interrupted {
-        let text = state.current_response.trim().to_string();
+        let text = active.response_text.trim().to_string();
         if !text.is_empty() {
             // Only UserIntent triggers carry a fresh user statement worth pairing
             // into RAG memories, linked via `memory_sources` to both the trigger
             // input record and this generation record.
             let persist_trigger = triggers.iter().find(|trigger| {
-                DispatchKind::from_trigger_kind(&trigger.kind)
-                    .is_some_and(DispatchKind::should_persist_memory)
+                DispatchKind::from_trigger_kind(trigger.kind).should_persist_memory()
             });
             if let Some(trigger) = persist_trigger {
                 if let Some(ref user_input) = trigger.content {
@@ -178,14 +164,16 @@ pub fn handle_response_complete(
             }
         }
 
-        state.last_completed_generation_id = Some(generation_id.to_string());
         actions.push(PipelineAction::UpdatePersonaIfChanged);
         actions.push(PipelineAction::PrefillCache);
     }
 
-    let (final_content, _) = active_generation_snapshot(state, was_interrupted);
-    let emotions = state.active_generation_emotions.clone();
+    let (final_content, _) = active.snapshot(was_interrupted);
+    let emotions = active.emotions.clone();
 
+    if !was_interrupted {
+        state.last_completed_generation_id = Some(generation_id.to_string());
+    }
     state.cancel_active_silence();
     actions.push(PipelineAction::StartSilenceTimers);
     state.cancel_active_gen();
@@ -258,8 +246,10 @@ pub fn handle_user_intent(
 /// P2: Barge-in on speech start — cancel silence and interrupt the active Talker generation.
 pub fn handle_vad_speech_start(state: &mut SessionState) -> Vec<PipelineAction> {
     state.cancel_active_silence();
-    match state.active_generation_id.clone() {
-        Some(generation_id) => vec![PipelineAction::BargeIn { generation_id }],
+    match state.active_generation.as_ref() {
+        Some(active) => vec![PipelineAction::BargeIn {
+            generation_id: active.id.clone(),
+        }],
         None => vec![],
     }
 }
@@ -433,22 +423,29 @@ pub fn handle_silence(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::events::TriggerKind;
 
     fn fresh_state() -> SessionState {
         SessionState::new("# Memory".into())
     }
 
-    fn trigger_ref(id: &str, kind: &str) -> TriggerRef {
+    fn state_with_gen(id: &str, seq: u64) -> SessionState {
+        let mut state = fresh_state();
+        state.begin_generation(id.into(), seq, vec![], vec![]);
+        state
+    }
+
+    fn trigger_ref(id: &str, kind: TriggerKind) -> TriggerRef {
         TriggerRef {
             id: id.into(),
-            kind: kind.into(),
+            kind,
         }
     }
 
-    fn trigger_record(id: &str, kind: &str, content: Option<&str>) -> TriggerRecord {
+    fn trigger_record(id: &str, kind: TriggerKind, content: Option<&str>) -> TriggerRecord {
         TriggerRecord {
             id: id.into(),
-            kind: kind.into(),
+            kind,
             content: content.map(str::to_string),
         }
     }
@@ -464,7 +461,7 @@ mod tests {
         let actions = handle_reasoner_failed(
             &mut state,
             Some((12, "gen_fail")),
-            trigger_ref("rev_1", "reasoner_failure"),
+            trigger_ref("rev_1", TriggerKind::ReasonerFailure),
             failure.clone(),
             true,
             vec![],
@@ -479,39 +476,52 @@ mod tests {
                 && trigger_ids == &vec!["rev_1".to_string()]
                 && context.trigger == Some(proto::generation_start::Trigger::ReasonerFailure(failure))
         ));
-        assert_eq!(state.active_generation_triggers[0].kind, "reasoner_failure");
+        assert_eq!(
+            state.active_generation.as_ref().unwrap().triggers[0].kind,
+            TriggerKind::ReasonerFailure
+        );
     }
 
     #[test]
     fn response_started_clears_response_buffer_and_emits_seq_and_triggers() {
         let mut state = fresh_state();
-        state.active_generation_id = Some("gen_1".into());
-        state.active_generation_seq = Some(42);
-        state.active_generation_triggers = vec![trigger_ref("inp_1", "user_input")];
-        state.current_response = "stale text".into();
+        state.begin_generation(
+            "gen_1".into(),
+            42,
+            vec![trigger_ref("inp_1", TriggerKind::UserInput)],
+            vec![],
+        );
+        state.active_generation.as_mut().unwrap().response_text = "stale text".into();
 
         let actions = handle_response_started(&mut state, "gen_1");
 
-        assert!(state.current_response.is_empty());
+        assert!(state
+            .active_generation
+            .as_ref()
+            .unwrap()
+            .response_text
+            .is_empty());
         assert_eq!(
             actions,
             vec![PipelineAction::SendResponseStarted {
                 seq: 42,
                 generation_id: "gen_1".into(),
-                triggered_by: vec![trigger_ref("inp_1", "user_input")],
+                triggered_by: vec![trigger_ref("inp_1", TriggerKind::UserInput)],
             }]
         );
     }
 
     #[test]
     fn sentence_accumulates_in_response_buffer() {
-        let mut state = fresh_state();
-        state.active_generation_id = Some("gen_1".into());
+        let mut state = state_with_gen("gen_1", 1);
 
         handle_sentence(&mut state, "gen_1", "Hello");
         let actions = handle_sentence(&mut state, "gen_1", "world");
 
-        assert_eq!(state.current_response, "Hello world ");
+        assert_eq!(
+            state.active_generation.as_ref().unwrap().response_text,
+            "Hello world "
+        );
         assert_eq!(
             actions,
             vec![PipelineAction::SendSentence {
@@ -523,10 +533,12 @@ mod tests {
 
     #[test]
     fn emotion_records_and_forwards_emotion() {
-        let mut state = fresh_state();
-        state.active_generation_id = Some("gen_1".into());
+        let mut state = state_with_gen("gen_1", 1);
         let actions = handle_emotion(&mut state, "gen_1", "joy");
-        assert_eq!(state.active_generation_emotions, vec!["joy"]);
+        assert_eq!(
+            state.active_generation.as_ref().unwrap().emotions,
+            vec!["joy"]
+        );
         assert_eq!(
             actions,
             vec![PipelineAction::SendEmotion {
@@ -538,8 +550,7 @@ mod tests {
 
     #[test]
     fn tool_request_dispatches_known_tool_with_generation_id() {
-        let mut state = fresh_state();
-        state.active_generation_id = Some("gen_1".into());
+        let state = state_with_gen("gen_1", 1);
         let actions = handle_tool_request(&state, "gen_1", "search", "req_1", "{}", true);
         assert_eq!(
             actions,
@@ -554,16 +565,14 @@ mod tests {
 
     #[test]
     fn tool_request_rejects_unknown_tool_without_dispatch() {
-        let mut state = fresh_state();
-        state.active_generation_id = Some("gen_1".into());
+        let state = state_with_gen("gen_1", 1);
         let actions = handle_tool_request(&state, "gen_1", "hallucinated", "req_2", "{}", false);
         assert!(actions.is_empty());
     }
 
     #[test]
     fn delegate_request_starts_reasoner_with_generation_id() {
-        let mut state = fresh_state();
-        state.active_generation_id = Some("gen_1".into());
+        let state = state_with_gen("gen_1", 1);
         let actions = handle_delegate_request(&state, "gen_1", "tsk_1", "summarize inbox");
         assert_eq!(
             actions,
@@ -577,25 +586,24 @@ mod tests {
 
     #[test]
     fn barge_in_ack_captures_spoken_and_unspoken_text() {
-        let mut state = fresh_state();
-        state.active_generation_id = Some("gen_1".into());
+        let mut state = state_with_gen("gen_1", 1);
         let actions = handle_barge_in_ack(&mut state, "gen_1", "I was say", "ing hello");
         assert!(actions.is_empty());
+        let active = state.active_generation.as_ref().unwrap();
         assert_eq!(
-            state.active_generation_barge_in,
-            Some(("I was say".into(), "ing hello".into()))
+            active.barge_in,
+            Some(BargeInSnapshot {
+                spoken: "I was say".into(),
+                unspoken: "ing hello".into(),
+            })
         );
-        assert_eq!(
-            state.active_generation_interrupt_reason.as_deref(),
-            Some("vad_barge_in")
-        );
+        assert_eq!(active.interrupt_reason.as_deref(), Some("vad_barge_in"));
     }
 
     #[test]
     fn response_complete_persists_memory_only_for_user_intent_triggers() {
-        let mut state = fresh_state();
-        state.active_generation_id = Some("gen_abc".into());
-        state.current_response = "The answer is 42. ".into();
+        let mut state = state_with_gen("gen_abc", 10);
+        state.active_generation.as_mut().unwrap().response_text = "The answer is 42. ".into();
 
         let actions = handle_response_complete(
             &mut state,
@@ -604,7 +612,7 @@ mod tests {
             false,
             &[trigger_record(
                 "inp_1",
-                "user_input",
+                TriggerKind::UserInput,
                 Some("What is the meaning?"),
             )],
         );
@@ -624,20 +632,23 @@ mod tests {
 
     #[test]
     fn response_complete_action_ordering_and_reset() {
-        let mut state = fresh_state();
+        let mut state = state_with_gen("gen_ord", 15);
         let token = tokio_util::sync::CancellationToken::new();
         let child = token.clone();
-        state.active_gen = Some(token);
-        state.active_generation_id = Some("gen_ord".into());
-        state.active_generation_seq = Some(15);
-        state.current_response = "response text ".into();
+        let active = state.active_generation.as_mut().unwrap();
+        active.cancel_token = Some(token);
+        active.response_text = "response text ".into();
 
         let actions = handle_response_complete(
             &mut state,
             "gen_ord",
             15,
             false,
-            &[trigger_record("inp_1", "user_input", Some("user msg"))],
+            &[trigger_record(
+                "inp_1",
+                TriggerKind::UserInput,
+                Some("user msg"),
+            )],
         );
 
         assert!(matches!(
@@ -658,25 +669,21 @@ mod tests {
             }
         );
         assert_eq!(actions.len(), 5);
-        assert!(state.active_gen.is_none());
-        assert!(state.active_generation_id.is_none());
-        assert!(state.active_generation_seq.is_none());
-        assert!(state.current_response.is_empty());
+        assert!(state.active_generation.is_none());
         assert!(child.is_cancelled());
     }
 
     #[test]
     fn response_complete_empty_response_does_not_persist_memory() {
-        let mut state = fresh_state();
-        state.active_generation_id = Some("gen_empty".into());
-        state.current_response = "   ".into();
+        let mut state = state_with_gen("gen_empty", 8);
+        state.active_generation.as_mut().unwrap().response_text = "   ".into();
 
         let actions = handle_response_complete(
             &mut state,
             "gen_empty",
             8,
             false,
-            &[trigger_record("inp_1", "user_input", Some("hi"))],
+            &[trigger_record("inp_1", TriggerKind::UserInput, Some("hi"))],
         );
 
         assert!(!actions
@@ -688,16 +695,19 @@ mod tests {
 
     #[test]
     fn response_complete_skips_memory_for_tool_result_trigger() {
-        let mut state = fresh_state();
-        state.active_generation_id = Some("gen_xyz".into());
-        state.current_response = "Tool says hello. ".into();
+        let mut state = state_with_gen("gen_xyz", 9);
+        state.active_generation.as_mut().unwrap().response_text = "Tool says hello. ".into();
 
         let actions = handle_response_complete(
             &mut state,
             "gen_xyz",
             9,
             false,
-            &[trigger_record("res_1", "tool_result", Some("tool payload"))],
+            &[trigger_record(
+                "res_1",
+                TriggerKind::ToolResult,
+                Some("tool payload"),
+            )],
         );
 
         assert!(!actions
@@ -709,16 +719,19 @@ mod tests {
 
     #[test]
     fn response_complete_skips_all_post_response_when_interrupted() {
-        let mut state = fresh_state();
-        state.active_generation_id = Some("gen_int".into());
-        state.current_response = "partial ".into();
+        let mut state = state_with_gen("gen_int", 11);
+        state.active_generation.as_mut().unwrap().response_text = "partial ".into();
 
         let actions = handle_response_complete(
             &mut state,
             "gen_int",
             11,
             true,
-            &[trigger_record("inp_1", "user_input", Some("question"))],
+            &[trigger_record(
+                "inp_1",
+                TriggerKind::UserInput,
+                Some("question"),
+            )],
         );
 
         assert!(!actions
@@ -748,17 +761,17 @@ mod tests {
         }];
 
         for channel in [UserInputChannel::Voice, UserInputChannel::Typed] {
-            let mut state = fresh_state();
+            let mut state = state_with_gen("gen_old", 1);
             let old_token = tokio_util::sync::CancellationToken::new();
             let old_child = old_token.clone();
-            state.active_gen = Some(old_token);
+            state.active_generation.as_mut().unwrap().cancel_token = Some(old_token);
 
             let actions = handle_user_intent(
                 &mut state,
                 5,
                 channel,
                 Some((6, "gen_1")),
-                trigger_ref("inp_1", "user_input"),
+                trigger_ref("inp_1", TriggerKind::UserInput),
                 "hello world",
                 true,
                 &retrieval,
@@ -782,9 +795,10 @@ mod tests {
                 } if trigger_ids == &vec!["inp_1".to_string()]
             )));
             assert!(old_child.is_cancelled());
-            assert_eq!(state.active_generation_id.as_deref(), Some("gen_1"));
-            assert_eq!(state.active_generation_seq, Some(6));
-            assert_eq!(state.active_generation_retrieved_memory_ids, vec!["mem_1"]);
+            let active = state.active_generation.as_ref().unwrap();
+            assert_eq!(active.id, "gen_1");
+            assert_eq!(active.seq, 6);
+            assert_eq!(active.retrieved_memory_ids, vec!["mem_1"]);
         }
     }
 
@@ -801,7 +815,7 @@ mod tests {
                 7,
                 channel,
                 None,
-                trigger_ref("inp_1", "user_input"),
+                trigger_ref("inp_1", TriggerKind::UserInput),
                 "hello",
                 false,
                 &[],
@@ -835,8 +849,8 @@ mod tests {
 
         let gen_token = tokio_util::sync::CancellationToken::new();
         let gen_child = gen_token.clone();
-        state.active_gen = Some(gen_token);
-        state.active_generation_id = Some("gen_vad".into());
+        state.begin_generation("gen_vad".into(), 1, vec![], vec![]);
+        state.active_generation.as_mut().unwrap().cancel_token = Some(gen_token);
         assert_eq!(
             handle_vad_speech_start(&mut state),
             vec![PipelineAction::BargeIn {
@@ -844,7 +858,12 @@ mod tests {
             }]
         );
         assert!(!gen_child.is_cancelled());
-        assert!(state.active_gen.is_some());
+        assert!(state
+            .active_generation
+            .as_ref()
+            .unwrap()
+            .cancel_token
+            .is_some());
     }
 
     #[test]
@@ -855,7 +874,7 @@ mod tests {
             1,
             UserInputChannel::Typed,
             Some((2, "gen_1")),
-            trigger_ref("inp_1", "user_input"),
+            trigger_ref("inp_1", TriggerKind::UserInput),
             "first",
             true,
             &[],
@@ -869,7 +888,7 @@ mod tests {
             3,
             UserInputChannel::Typed,
             Some((4, "gen_2")),
-            trigger_ref("inp_2", "user_input"),
+            trigger_ref("inp_2", TriggerKind::UserInput),
             "second",
             true,
             &[],
@@ -879,22 +898,25 @@ mod tests {
         );
         let gen2_token = tokio_util::sync::CancellationToken::new();
         let gen2_child = gen2_token.clone();
-        state.active_gen = Some(gen2_token);
+        state.active_generation.as_mut().unwrap().cancel_token = Some(gen2_token);
         let _ = handle_sentence(&mut state, "gen_2", "second partial");
 
         let stale = handle_response_complete(&mut state, "gen_1", 2, true, &[]);
         assert!(stale.is_empty());
         assert!(!gen2_child.is_cancelled());
-        assert_eq!(state.active_generation_id.as_deref(), Some("gen_2"));
-        assert_eq!(state.current_response, "second partial ");
+        let active = state.active_generation.as_ref().unwrap();
+        assert_eq!(active.id, "gen_2");
+        assert_eq!(active.response_text, "second partial ");
     }
 
     #[test]
     fn stale_talker_outputs_are_all_dropped() {
         for active in [None, Some("gen_active")] {
             let mut state = fresh_state();
-            state.active_generation_id = active.map(str::to_string);
-            state.current_response = "existing ".into();
+            if let Some(id) = active {
+                state.begin_generation(id.into(), 1, vec![], vec![]);
+                state.active_generation.as_mut().unwrap().response_text = "existing ".into();
+            }
 
             for bad_id in ["gen_stale", ""] {
                 assert!(handle_response_started(&mut state, bad_id).is_empty());
@@ -910,25 +932,32 @@ mod tests {
                     bad_id,
                     99,
                     false,
-                    &[trigger_record("inp_1", "user_input", Some("hi"))]
+                    &[trigger_record("inp_1", TriggerKind::UserInput, Some("hi"))]
                 )
                 .is_empty());
             }
-            assert_eq!(state.current_response, "existing ");
-            assert_eq!(state.active_generation_id.as_deref(), active);
+            assert_eq!(
+                state.active_generation.as_ref().map(|g| g.id.as_str()),
+                active
+            );
+            if active.is_some() {
+                assert_eq!(
+                    state.active_generation.as_ref().unwrap().response_text,
+                    "existing "
+                );
+            }
         }
     }
 
     #[test]
     fn dispatch_paths_and_gating_for_tool_reasoner_and_silence() {
-        let mut state = fresh_state();
+        let mut state = state_with_gen("gen_user", 1);
 
         // Tool result clears active gen when Talker is not ready.
-        state.active_generation_id = Some("gen_user".into());
         assert!(handle_tool_result(
             &mut state,
             None,
-            trigger_ref("res_0", "tool_result"),
+            trigger_ref("res_0", TriggerKind::ToolResult),
             "req_0",
             "ok",
             false,
@@ -937,13 +966,13 @@ mod tests {
             &[],
         )
         .is_empty());
-        assert!(state.active_generation_id.is_none());
+        assert!(state.active_generation.is_none());
 
-        state.active_generation_id = Some("gen_user".into());
+        state.begin_generation("gen_user".into(), 1, vec![], vec![]);
         let tool_actions = handle_tool_result(
             &mut state,
             Some((10, "gen_tool")),
-            trigger_ref("res_1", "tool_result"),
+            trigger_ref("res_1", TriggerKind::ToolResult),
             "req_1",
             "ok",
             true,
@@ -952,17 +981,17 @@ mod tests {
             &[],
         );
         assert_eq!(tool_actions.len(), 1);
-        assert_eq!(state.active_generation_id.as_deref(), Some("gen_tool"));
+        assert_eq!(state.active_generation.as_ref().unwrap().id, "gen_tool");
         assert!(handle_sentence(&mut state, "gen_user", "late").is_empty());
         assert!(!handle_sentence(&mut state, "gen_tool", "current").is_empty());
         assert!(!handle_response_complete(&mut state, "gen_tool", 10, false, &[]).is_empty());
-        assert!(state.active_generation_id.is_none());
+        assert!(state.active_generation.is_none());
 
         // Reasoner step filtering / generating / not-ready gates.
         assert!(handle_reasoner_step(
             &mut state,
             Some((11, "gen_step")),
-            trigger_ref("rev_0", "reasoner_step"),
+            trigger_ref("rev_0", TriggerKind::ReasonerStep),
             "tsk_1",
             "filtered",
             false,
@@ -973,7 +1002,7 @@ mod tests {
         assert!(handle_reasoner_step(
             &mut state,
             None,
-            trigger_ref("rev_0", "reasoner_step"),
+            trigger_ref("rev_0", TriggerKind::ReasonerStep),
             "tsk_1",
             "offline",
             true,
@@ -985,7 +1014,7 @@ mod tests {
         let step_actions = handle_reasoner_step(
             &mut state,
             Some((11, "gen_step")),
-            trigger_ref("rev_step", "reasoner_step"),
+            trigger_ref("rev_step", TriggerKind::ReasonerStep),
             "tsk_1",
             "working",
             true,
@@ -993,11 +1022,11 @@ mod tests {
             vec![],
         );
         assert_eq!(step_actions.len(), 1);
-        assert_eq!(state.active_generation_id.as_deref(), Some("gen_step"));
+        assert_eq!(state.active_generation.as_ref().unwrap().id, "gen_step");
         assert!(handle_reasoner_step(
             &mut state,
             Some((12, "gen_step_2")),
-            trigger_ref("rev_2", "reasoner_step"),
+            trigger_ref("rev_2", TriggerKind::ReasonerStep),
             "tsk_1",
             "busy",
             true,
@@ -1008,7 +1037,7 @@ mod tests {
         assert!(handle_silence(
             &mut state,
             Some((12, "gen_sil")),
-            trigger_ref("sil_0", "silence_trigger"),
+            trigger_ref("sil_0", TriggerKind::SilenceTrigger),
             Duration::from_secs(30),
             true,
             true,
@@ -1020,7 +1049,7 @@ mod tests {
         let comp_actions = handle_reasoner_completed(
             &mut state,
             Some((13, "gen_comp")),
-            trigger_ref("rev_done", "reasoner_result"),
+            trigger_ref("rev_done", TriggerKind::ReasonerResult),
             "tsk_1",
             "done",
             true,
@@ -1029,13 +1058,13 @@ mod tests {
             &[],
         );
         assert_eq!(comp_actions.len(), 1);
-        assert_eq!(state.active_generation_id.as_deref(), Some("gen_comp"));
+        assert_eq!(state.active_generation.as_ref().unwrap().id, "gen_comp");
         assert!(!handle_response_complete(&mut state, "gen_comp", 13, false, &[]).is_empty());
 
         assert!(handle_reasoner_completed(
             &mut state,
             None,
-            trigger_ref("rev_done2", "reasoner_result"),
+            trigger_ref("rev_done2", TriggerKind::ReasonerResult),
             "tsk_2",
             "done",
             false,
@@ -1048,7 +1077,7 @@ mod tests {
         assert!(handle_silence(
             &mut state,
             Some((14, "gen_sil_off")),
-            trigger_ref("sil_off", "silence_trigger"),
+            trigger_ref("sil_off", TriggerKind::SilenceTrigger),
             Duration::from_secs(30),
             false,
             true,
@@ -1059,7 +1088,7 @@ mod tests {
         assert!(handle_silence(
             &mut state,
             None,
-            trigger_ref("sil_nr", "silence_trigger"),
+            trigger_ref("sil_nr", TriggerKind::SilenceTrigger),
             Duration::from_secs(30),
             true,
             false,
@@ -1071,7 +1100,7 @@ mod tests {
         let silence_actions = handle_silence(
             &mut state,
             Some((14, "gen_sil")),
-            trigger_ref("sil_1", "silence_trigger"),
+            trigger_ref("sil_1", TriggerKind::SilenceTrigger),
             Duration::from_secs(30),
             true,
             true,
@@ -1079,7 +1108,7 @@ mod tests {
             vec![],
         );
         assert_eq!(silence_actions.len(), 1);
-        assert_eq!(state.active_generation_id.as_deref(), Some("gen_sil"));
+        assert_eq!(state.active_generation.as_ref().unwrap().id, "gen_sil");
         assert!(!handle_response_complete(&mut state, "gen_sil", 14, false, &[]).is_empty());
         assert!(handle_sentence(&mut state, "gen_sil", "too late").is_empty());
     }

@@ -92,19 +92,18 @@ fn should_skip_replayed_live_event(
     up_to_seq: u64,
     terminal_generation_ids: &HashSet<String>,
 ) -> bool {
-    if meta.replay_meta.is_duplicate_echo {
-        return false;
-    }
-    match meta.event_type.as_str() {
-        "user_input" | "response_started" => {
-            meta.replay_meta.seq.is_some_and(|seq| seq <= up_to_seq)
+    match meta {
+        MetadataEvent::UserInput {
+            seq,
+            is_duplicate_echo,
+            ..
+        } => !*is_duplicate_echo && *seq <= up_to_seq,
+        MetadataEvent::ResponseStarted { seq, .. } => *seq <= up_to_seq,
+        MetadataEvent::Sentence { generation_id, .. }
+        | MetadataEvent::Emotion { generation_id, .. }
+        | MetadataEvent::ResponseComplete { generation_id, .. } => {
+            terminal_generation_ids.contains(generation_id)
         }
-        "sentence" | "emotion" | "response_complete" => meta
-            .replay_meta
-            .generation_id
-            .as_deref()
-            .is_some_and(|gen_id| terminal_generation_ids.contains(gen_id)),
-        _ => false,
     }
 }
 

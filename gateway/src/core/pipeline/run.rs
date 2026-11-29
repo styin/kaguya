@@ -15,84 +15,30 @@ use crate::core::output::OutputManager;
 use crate::core::types::{ControlSignal, InputEvent};
 use crate::lifecycle::{LifecycleSupervisor, ShutdownReason};
 use crate::storage::events::{
-    EventStore, FinalizedGeneration, PreemptGeneration, RecordedEvent, TriggerRef,
-    UserInputChannel, OUTCOME_ABANDONED, OUTCOME_COMPLETED, OUTCOME_INTERRUPTED,
+    EventOutcome, EventStore, FinalizedGeneration, RecordedEvent, TriggerKind, TriggerRef,
+    UserInputChannel,
 };
 use crate::telemetry::{TelemetryClient, TelemetryCorrelation};
 use kaguya_protocol::proto;
 
 use super::{handlers, PipelineComponents, SessionState};
 
-struct OwnedPreempt {
-    generation_id: String,
-    content: Option<String>,
-    unspoken_text: Option<String>,
-    interrupt_reason: Option<String>,
-    emotions: Vec<String>,
-    retrieved_memory_ids: Vec<String>,
-}
-
-impl OwnedPreempt {
-    fn from_session(session: &SessionState, default_interrupt_reason: &str) -> Option<Self> {
-        let generation_id = session.active_generation_id.clone()?;
-        let (content, unspoken_text) = handlers::active_generation_snapshot(session, true);
-        let interrupt_reason = session
-            .active_generation_interrupt_reason
-            .clone()
-            .unwrap_or_else(|| default_interrupt_reason.to_string());
-        Some(Self {
-            generation_id,
-            content,
-            unspoken_text,
-            interrupt_reason: Some(interrupt_reason),
-            emotions: session.active_generation_emotions.clone(),
-            retrieved_memory_ids: session.active_generation_retrieved_memory_ids.clone(),
-        })
-    }
-
-    fn as_preempt(&self) -> PreemptGeneration<'_> {
-        PreemptGeneration {
-            generation_id: &self.generation_id,
-            content: self.content.as_deref(),
-            unspoken_text: self.unspoken_text.as_deref(),
-            interrupt_reason: self.interrupt_reason.as_deref(),
-            emotions: &self.emotions,
-            retrieved_memory_ids: &self.retrieved_memory_ids,
-        }
-    }
-}
-
 async fn finalize_active_generation(
     event_store: &EventStore,
     session: &SessionState,
-    outcome: &str,
+    outcome: EventOutcome,
     default_interrupt_reason: Option<&str>,
 ) -> anyhow::Result<Option<FinalizedGeneration>> {
-    let Some(generation_id) = session.active_generation_id.clone() else {
+    let Some(active) = session.active_generation.as_ref() else {
         return Ok(None);
     };
-    let (content, unspoken_text) =
-        handlers::active_generation_snapshot(session, outcome == OUTCOME_INTERRUPTED);
-    let interrupt_reason = session
-        .active_generation_interrupt_reason
-        .as_deref()
-        .or(default_interrupt_reason);
-    let seq = event_store
-        .complete_generation(
-            &generation_id,
-            content.as_deref(),
-            outcome,
-            unspoken_text.as_deref(),
-            interrupt_reason,
-            &session.active_generation_emotions,
-            &session.active_generation_retrieved_memory_ids,
-        )
-        .await?;
+    let completion = active.to_completion(outcome, default_interrupt_reason);
+    let seq = event_store.complete_generation(&completion).await?;
     Ok(seq.map(|seq| FinalizedGeneration {
         seq,
-        generation_id,
-        content,
-        emotions: session.active_generation_emotions.clone(),
+        generation_id: completion.generation_id,
+        content: completion.content,
+        emotions: completion.emotions,
     }))
 }
 
@@ -107,13 +53,16 @@ async fn prepare_p3_continuation(
     if !talker_ready {
         return Ok(None);
     }
-    let preempt = OwnedPreempt::from_session(session, "preempted");
+    let preempt = session
+        .active_generation
+        .as_ref()
+        .map(|active| active.to_completion(EventOutcome::Interrupted, Some("preempted")));
     let begun = match event_store
         .begin_generation_with_history(
             &[trigger_id.to_string()],
             &[],
             Some(before_seq),
-            preempt.as_ref().map(OwnedPreempt::as_preempt),
+            preempt.as_ref(),
         )
         .await
     {
@@ -165,11 +114,11 @@ pub async fn run(
                 match ctrl {
                     ControlSignal::Stop => {
                         info!("P0: STOP");
-                        let active_gen_id = session.active_generation_id.clone();
+                        let active_gen_id = session.active_generation.as_ref().map(|g| g.id.clone());
                         let finalized = match finalize_active_generation(
                             event_store,
                             &session,
-                            OUTCOME_INTERRUPTED,
+                            EventOutcome::Interrupted,
                             Some("stop"),
                         )
                         .await
@@ -204,7 +153,7 @@ pub async fn run(
                         if let Err(error) = finalize_active_generation(
                             event_store,
                             &session,
-                            OUTCOME_ABANDONED,
+                            EventOutcome::Abandoned,
                             None,
                         )
                         .await
@@ -226,7 +175,7 @@ pub async fn run(
                 if !session.is_active_generation(generation_id) {
                     debug!(
                         %generation_id,
-                        active_generation_id = ?session.active_generation_id,
+                        active_generation_id = ?session.active_generation.as_ref().map(|g| g.id.as_str()),
                         "dropping stale Talker generation event"
                     );
                     continue;
@@ -311,29 +260,17 @@ pub async fn run(
                     Some(proto::talker_output::Payload::ResponseComplete(rc)) => {
                         debug!(interrupted = rc.was_interrupted, "response complete");
                         let outcome = if rc.was_interrupted {
-                            OUTCOME_INTERRUPTED
+                            EventOutcome::Interrupted
                         } else {
-                            OUTCOME_COMPLETED
+                            EventOutcome::Completed
                         };
-                        let (final_content, unspoken_text) =
-                            handlers::active_generation_snapshot(&session, rc.was_interrupted);
-                        let interrupt_reason = rc.was_interrupted.then(|| {
-                            session
-                                .active_generation_interrupt_reason
-                                .clone()
-                                .unwrap_or_else(|| "vad_barge_in".into())
-                        });
-                        let completed_seq = match event_store
-                            .complete_generation(
-                                generation_id,
-                                final_content.as_deref(),
-                                outcome,
-                                unspoken_text.as_deref(),
-                                interrupt_reason.as_deref(),
-                                &session.active_generation_emotions,
-                                &session.active_generation_retrieved_memory_ids,
-                            )
-                            .await
+                        let Some(completion) = session
+                            .active_generation(generation_id)
+                            .map(|active| active.to_completion(outcome, Some("vad_barge_in")))
+                        else {
+                            continue;
+                        };
+                        let completed_seq = match event_store.complete_generation(&completion).await
                         {
                             Ok(Some(seq)) => seq,
                             Ok(None) => {
@@ -430,13 +367,15 @@ pub async fn run(
                     let rag_elapsed_ms = rag_started.elapsed().as_millis() as u64;
                     let retrieved_memory_ids: Vec<String> =
                         retrieval.iter().map(|result| result.id.clone()).collect();
-                    let preempt = OwnedPreempt::from_session(&session, "preempted");
+                    let preempt = session.active_generation.as_ref().map(|active| {
+                        active.to_completion(EventOutcome::Interrupted, Some("preempted"))
+                    });
                     match event_store
                         .begin_generation_with_history(
                             &[recorded.id.clone()],
                             &retrieved_memory_ids,
                             Some(recorded.seq),
-                            preempt.as_ref().map(OwnedPreempt::as_preempt),
+                            preempt.as_ref(),
                         )
                         .await
                     {
@@ -505,7 +444,7 @@ pub async fn run(
 
                 let trigger_ref = TriggerRef {
                     id: recorded.id,
-                    kind: "user_input".into(),
+                    kind: TriggerKind::UserInput,
                 };
                 let actions = handlers::handle_user_intent(
                     &mut session,
@@ -580,7 +519,7 @@ pub async fn run(
                             gen_rec.as_ref().map(|g| (g.seq, g.id.as_str())),
                             TriggerRef {
                                 id: result_rec.id,
-                                kind: "tool_result".into(),
+                                kind: TriggerKind::ToolResult,
                             },
                             &request_id,
                             &content,
@@ -631,7 +570,7 @@ pub async fn run(
                             Some((gen_rec.seq, gen_rec.id.as_str())),
                             TriggerRef {
                                 id: step_rec.id,
-                                kind: "reasoner_step".into(),
+                                kind: TriggerKind::ReasonerStep,
                             },
                             &task_id,
                             &description,
@@ -674,7 +613,7 @@ pub async fn run(
                             gen_rec.as_ref().map(|g| (g.seq, g.id.as_str())),
                             TriggerRef {
                                 id: res_rec.id,
-                                kind: "reasoner_result".into(),
+                                kind: TriggerKind::ReasonerResult,
                             },
                             &task_id,
                             &summary,
@@ -718,7 +657,7 @@ pub async fn run(
                             gen_rec.as_ref().map(|g| (g.seq, g.id.as_str())),
                             TriggerRef {
                                 id: fail_rec.id,
-                                kind: "reasoner_failure".into(),
+                                kind: TriggerKind::ReasonerFailure,
                             },
                             proto::ReasonerFailure { task_id, message, code },
                             ready && gen_rec.is_some(),
@@ -779,7 +718,7 @@ pub async fn run(
                         Some((gen_rec.seq, gen_rec.id.as_str())),
                         TriggerRef {
                             id: sil_rec.id,
-                            kind: "silence_trigger".into(),
+                            kind: TriggerKind::SilenceTrigger,
                         },
                         duration,
                         silence_enabled,

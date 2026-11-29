@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 import { config } from "./config";
 import type {
   EgressMessage,
+  GenerationCompletion,
   GenerationEntry,
   IngressMessage,
   InputEntry,
@@ -181,12 +182,12 @@ export function selectTranscript(events: WsEvent[]): TranscriptEntry[] {
               entries.push(entry);
             }
           } else {
-            const interrupted = item.outcome === "interrupted";
-            const completeAt =
-              item.completed_at_ms ??
-              (item.outcome !== null ? item.created_at_ms : null);
+            const completion: GenerationCompletion | null =
+              item.outcome !== null
+                ? { outcome: item.outcome, completed_at: item.completed_at_ms }
+                : null;
             const sentences = item.content
-              ? [{ text: item.content, ts: completeAt ?? item.created_at_ms }]
+              ? [{ text: item.content, ts: item.completed_at_ms ?? item.created_at_ms }]
               : [];
             const emotion =
               item.emotions.length > 0
@@ -198,9 +199,7 @@ export function selectTranscript(events: WsEvent[]): TranscriptEntry[] {
               existing.seq = item.seq;
               existing.triggered_by = item.triggered_by;
               existing.started_at = item.created_at_ms;
-              existing.complete_at = completeAt;
-              existing.interrupted = interrupted;
-              existing.outcome = item.outcome;
+              existing.completion = completion;
               if (sentences.length > 0) {
                 existing.sentences = sentences;
               }
@@ -214,9 +213,7 @@ export function selectTranscript(events: WsEvent[]): TranscriptEntry[] {
                 generation_id: item.generation_id,
                 triggered_by: item.triggered_by,
                 started_at: item.created_at_ms,
-                complete_at: completeAt,
-                interrupted,
-                outcome: item.outcome,
+                completion,
                 sentences,
                 ...(emotion !== undefined ? { emotion } : {}),
               };
@@ -239,9 +236,7 @@ export function selectTranscript(events: WsEvent[]): TranscriptEntry[] {
             generation_id: m.data.generation_id,
             triggered_by: m.data.triggered_by,
             started_at: ev.ts,
-            complete_at: null,
-            interrupted: false,
-            outcome: null,
+            completion: null,
             sentences: [],
           };
           assistantById.set(m.data.generation_id, entry);
@@ -263,9 +258,10 @@ export function selectTranscript(events: WsEvent[]): TranscriptEntry[] {
       case "response_complete": {
         const entry = assistantById.get(m.data.generation_id);
         if (entry) {
-          entry.complete_at = ev.ts;
-          entry.interrupted = m.data.interrupted;
-          entry.outcome = m.data.interrupted ? "interrupted" : "completed";
+          entry.completion = {
+            outcome: m.data.interrupted ? "interrupted" : "completed",
+            completed_at: ev.ts,
+          };
           if (typeof m.data.content === "string" && m.data.content.trim().length > 0) {
             const currentText = entry.sentences.map((s) => s.text).join(" ").trim();
             if (currentText !== m.data.content.trim()) {
@@ -299,16 +295,23 @@ export function selectTranscript(events: WsEvent[]): TranscriptEntry[] {
   return entries;
 }
 
+export function entryKey(entry: TranscriptEntry): string {
+  return entry.kind === "assistant"
+    ? `assistant:${entry.generation_id}`
+    : `user:${entry.input_id}`;
+}
+
+export function entryBody(entry: TranscriptEntry): string {
+  return entry.kind === "assistant"
+    ? entry.sentences.map((s) => s.text).join(" ")
+    : entry.text;
+}
+
 export function selectReconnectSinceSeq(events: WsEvent[], lastSeq: number): number {
   const entries = selectTranscript(events);
   let minInFlightSeq: number | null = null;
   for (const entry of entries) {
-    if (
-      entry.kind === "assistant" &&
-      entry.complete_at === null &&
-      entry.outcome === null &&
-      entry.seq > 0
-    ) {
+    if (entry.kind === "assistant" && entry.completion === null && entry.seq > 0) {
       minInFlightSeq =
         minInFlightSeq === null ? entry.seq : Math.min(minInFlightSeq, entry.seq);
     }
@@ -319,11 +322,7 @@ export function selectReconnectSinceSeq(events: WsEvent[], lastSeq: number): num
 export function selectStreamingGeneration(entries: TranscriptEntry[]): GenerationEntry | null {
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];
-    if (
-      entry.kind === "assistant" &&
-      entry.complete_at === null &&
-      entry.outcome === null
-    ) {
+    if (entry.kind === "assistant" && entry.completion === null) {
       return entry;
     }
   }
@@ -331,7 +330,9 @@ export function selectStreamingGeneration(entries: TranscriptEntry[]): Generatio
 }
 
 export function generationDurationMs(entry: GenerationEntry): number | null {
-  return entry.complete_at === null ? null : entry.complete_at - entry.started_at;
+  return entry.completion?.completed_at != null
+    ? entry.completion.completed_at - entry.started_at
+    : null;
 }
 
 export function selectWsInCount(events: WsEvent[]): number {

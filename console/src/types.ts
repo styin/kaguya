@@ -94,15 +94,18 @@ export type WsEvent =
 
 export type Sentence = { text: string; ts: number };
 
+export type GenerationCompletion = {
+  outcome: GenerationOutcome;
+  completed_at: number | null;
+};
+
 export type GenerationEntry = {
   kind: "assistant";
   seq: number;
   generation_id: string;
   triggered_by: TriggerRef[];
   started_at: number;
-  complete_at: number | null;
-  interrupted: boolean;
-  outcome: GenerationOutcome | null;
+  completion: GenerationCompletion | null;
   sentences: Sentence[];
   emotion?: string;
 };

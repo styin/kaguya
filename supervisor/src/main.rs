@@ -42,7 +42,7 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("init-instance and fork-instance are Gateway commands");
     }
     let selection = DeploymentSelection::discover(cli.options)?;
-    let mut resolved = RuntimeConfig::load_selected(&selection)?;
+    let resolved = RuntimeConfig::load_selected(&selection)?;
     validate_gateway_settings(&selection)?;
     let scope = validate_instance(&selection)?;
     let addr: std::net::SocketAddr = resolved.config.supervisor_addr.parse()?;
@@ -56,7 +56,6 @@ async fn main() -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    resolved.config.set_instance_session(scope);
     // Bind the control plane before launching Gateway. Gateway initializes its
     // SandboxClient during boot and must never race the Supervisor listener.
     let listener = tokio::net::TcpListener::bind(addr).await?;

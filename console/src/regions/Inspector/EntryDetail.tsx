@@ -22,6 +22,8 @@ export function EntryDetail({ entry }: { entry: TranscriptEntry }) {
   }
 
   const duration = generationDurationMs(entry);
+  const statusLabel = entry.completion?.outcome ?? "in flight";
+  const durationLabel = duration === null ? null : `${(duration / 1000).toFixed(2)}s`;
 
   return (
     <div className="inspector">
@@ -29,8 +31,11 @@ export function EntryDetail({ entry }: { entry: TranscriptEntry }) {
         <div className="entry-detail-header">
           <span className="entry-detail-id">{entry.generation_id}</span>
           <span className="entry-detail-meta">
-            {entry.outcome ?? "in flight"} ·{" "}
-            {duration === null ? "in flight" : `${(duration / 1000).toFixed(2)}s`}
+            {entry.completion === null
+              ? "in flight"
+              : durationLabel === null
+                ? `${statusLabel} · —`
+                : `${statusLabel} · ${durationLabel}`}
           </span>
         </div>
         {entry.triggered_by.length > 0 && (

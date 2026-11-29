@@ -1,5 +1,5 @@
 import type { GenerationEntry } from "../../types";
-import { entryBody } from "../TranscriptPanel/TranscriptRow";
+import { entryBody } from "../../store";
 
 /**
  * Live monitor: streaming-generation card. Renders the in-flight or most-recent

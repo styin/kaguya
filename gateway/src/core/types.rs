@@ -1,5 +1,6 @@
 //! Gateway Internal Types
 
+use crate::storage::events::{TriggerKind, TriggerRef, UserInputChannel};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -72,19 +73,37 @@ pub struct ActiveTask {
     pub description: String,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct LiveReplayMeta {
-    pub seq: Option<u64>,
-    pub generation_id: Option<String>,
-    pub is_duplicate_echo: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MetadataEvent {
-    pub event_type: String,
-    pub data: serde_json::Value,
-    #[serde(skip, default)]
-    pub replay_meta: LiveReplayMeta,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event_type", content = "data", rename_all = "snake_case")]
+pub enum MetadataEvent {
+    Sentence {
+        generation_id: String,
+        text: String,
+    },
+    Emotion {
+        generation_id: String,
+        emotion: String,
+    },
+    ResponseStarted {
+        seq: u64,
+        generation_id: String,
+        triggered_by: Vec<TriggerRef>,
+    },
+    ResponseComplete {
+        seq: u64,
+        generation_id: String,
+        interrupted: bool,
+        content: Option<String>,
+        emotions: Vec<String>,
+    },
+    UserInput {
+        seq: u64,
+        input_id: String,
+        text: String,
+        channel: UserInputChannel,
+        #[serde(skip)]
+        is_duplicate_echo: bool,
+    },
 }
 
 /// What kind of round triggered the active Talker dispatch?
@@ -118,15 +137,14 @@ pub enum DispatchKind {
 
 impl DispatchKind {
     /// Derive the dispatch kind from an authoritative trigger record's `kind`.
-    pub fn from_trigger_kind(kind: &str) -> Option<Self> {
+    pub fn from_trigger_kind(kind: TriggerKind) -> Self {
         match kind {
-            "user_input" => Some(Self::UserIntent),
-            "tool_result" => Some(Self::ToolResult),
-            "reasoner_step" => Some(Self::ReasonerNarration),
-            "reasoner_result" => Some(Self::ReasonerResult),
-            "reasoner_failure" => Some(Self::ReasonerFailure),
-            "silence_trigger" => Some(Self::Silence),
-            _ => None,
+            TriggerKind::UserInput => Self::UserIntent,
+            TriggerKind::ToolResult => Self::ToolResult,
+            TriggerKind::ReasonerStep => Self::ReasonerNarration,
+            TriggerKind::ReasonerResult => Self::ReasonerResult,
+            TriggerKind::ReasonerFailure => Self::ReasonerFailure,
+            TriggerKind::SilenceTrigger => Self::Silence,
         }
     }
 

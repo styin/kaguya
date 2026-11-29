@@ -34,15 +34,14 @@ test("queued output stays associated with its originating generation", () => {
   ]);
   assert.deepEqual(entries.map((entry) => entry.generation_id), ["g1", "g2"]);
   assert.deepEqual(entries[0].sentences.map((sentence) => sentence.text), ["delayed g1", "known late output"]);
-  assert.equal(entries[0].interrupted, true);
-  assert.equal(entries[0].outcome, "interrupted");
-  assert.equal(entries[0].complete_at, 8);
+  assert.deepEqual(entries[0].completion, { outcome: "interrupted", completed_at: 8 });
+  assert.equal(store.generationDurationMs(entries[0]), 7);
   assert.equal(entries[0].emotion, undefined);
   assert.deepEqual(entries[0].triggered_by, [{ id: "inp_1", kind: "user_input" }]);
   assert.deepEqual(entries[1].sentences, []);
   assert.equal(entries[1].emotion, "calm");
-  assert.equal(entries[1].outcome, "completed");
-  assert.equal(entries[1].complete_at, 10);
+  assert.deepEqual(entries[1].completion, { outcome: "completed", completed_at: 10 });
+  assert.equal(store.generationDurationMs(entries[1]), 8);
 });
 
 test("user rows render strictly from server-echoed user_input and deduplicate by input_id", () => {
@@ -104,11 +103,54 @@ test("transcript_replay hydrates history and updates in-flight generations on re
   const entries = store.selectTranscript(afterReconnect);
   assert.equal(entries.length, 3);
   assert.equal(entries[1].generation_id, "gen_6");
-  assert.equal(entries[1].outcome, "completed");
+  assert.deepEqual(entries[1].completion, { outcome: "completed", completed_at: 150 });
   assert.equal(entries[1].emotion, "joy");
   assert.deepEqual(entries[1].sentences.map((s) => s.text), ["part 1 part 2"]);
-  assert.equal(entries[2].outcome, "abandoned");
+  assert.deepEqual(entries[2].completion, { outcome: "abandoned", completed_at: 180 });
   assert.equal(store.selectReconnectSinceSeq(afterReconnect, 7), 7);
+});
+
+test("terminal replayed generations with null completed_at_ms stay terminal with null duration", () => {
+  const events = [
+    incoming(300, "transcript_replay", {
+      up_to_seq: 9,
+      entries: [
+        {
+          kind: "generation",
+          seq: 8,
+          generation_id: "gen_abandoned",
+          triggered_by: [{ id: "inp_8", kind: "user_input" }],
+          content: null,
+          emotions: [],
+          outcome: "abandoned",
+          created_at_ms: 200,
+          completed_at_ms: null,
+        },
+        {
+          kind: "generation",
+          seq: 9,
+          generation_id: "gen_failed",
+          triggered_by: [{ id: "inp_9", kind: "user_input" }],
+          content: "partial",
+          emotions: [],
+          outcome: "failed",
+          created_at_ms: 250,
+          completed_at_ms: null,
+        },
+      ],
+    }),
+  ];
+
+  const entries = store.selectTranscript(events);
+  assert.equal(entries.length, 2);
+  assert.deepEqual(entries[0].completion, { outcome: "abandoned", completed_at: null });
+  assert.deepEqual(entries[1].completion, { outcome: "failed", completed_at: null });
+  assert.equal(store.generationDurationMs(entries[0]), null);
+  assert.equal(store.generationDurationMs(entries[1]), null);
+  assert.equal(store.selectStreamingGeneration(entries), null);
+  assert.equal(store.selectReconnectSinceSeq(events, 9), 9);
+  assert.equal(store.entryKey(entries[0]), "assistant:gen_abandoned");
+  assert.equal(store.entryBody(entries[1]), "partial");
 });
 
 test("response_complete reconciles missing pre-connect sentences and emotions without dropping full stream timestamps", () => {

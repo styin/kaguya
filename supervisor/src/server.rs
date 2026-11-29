@@ -173,12 +173,7 @@ async fn sandbox_execute(
             app.execute_in_sandbox(&handle, &request.request_id, &request.args_json)
                 .await
         }
-        Err(error) => serde_json::json!({
-            "stdout": "", "stderr": "", "exit_code": -1,
-            "timed_out": false, "truncated": false,
-            "error": error.to_string(),
-        })
-        .to_string(),
+        Err(error) => crate::sandbox::ExecResult::backend_error(error.to_string()).to_tool_json(),
     };
     Json(SandboxExecuteResponse { content })
 }
@@ -257,7 +252,7 @@ async fn telemetry_ingest(
             Json(serde_json::json!({"error": "telemetry instance/session correlation mismatch"})),
         ));
     }
-    Ok(Json(app.telemetry().emit_incoming(request).await))
+    Ok(Json(app.telemetry().emit_incoming(request)))
 }
 
 async fn telemetry_since(

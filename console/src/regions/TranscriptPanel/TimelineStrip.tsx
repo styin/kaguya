@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { entryKey } from "../../store";
 import type { TranscriptEntry } from "../../types";
 
 // Visible window width in ms (right edge = NOW, left edge = NOW - WINDOW).
@@ -46,42 +47,51 @@ export function TimelineStrip({
               {L.id === "user" &&
                 entries
                   .filter((e) => e.kind === "user")
-                  .map((e) =>
-                    e.kind === "user" ? (
+                  .map((e) => {
+                    if (e.kind !== "user") return null;
+                    const key = entryKey(e);
+                    return (
                       <Block
                         key={e.input_id}
                         kind="user"
                         startMs={e.ts}
                         endMs={e.ts + 600}
                         now={now}
-                        selected={selectedKey === `user:${e.input_id}`}
-                        onClick={() => onSelect(`user:${e.input_id}`)}
+                        selected={selectedKey === key}
+                        onClick={() => onSelect(key)}
                       />
-                    ) : null,
-                  )}
+                    );
+                  })}
               {L.id === "talker" &&
                 entries
                   .filter((e) => e.kind === "assistant")
-                  .map((e, i) =>
-                    e.kind === "assistant" ? (
+                  .map((e) => {
+                    if (e.kind !== "assistant") return null;
+                    const key = entryKey(e);
+                    const outcome = e.completion?.outcome ?? null;
+                    const blockKind =
+                      outcome === null
+                        ? "talker live"
+                        : outcome === "completed"
+                          ? "talker"
+                          : "interrupted";
+                    const endMs =
+                      e.completion === null
+                        ? now
+                        : e.completion.completed_at ?? e.started_at;
+                    return (
                       <Block
-                        key={`a${i}`}
-                        kind={
-                          e.complete_at === null
-                            ? "talker live"
-                            : e.interrupted
-                              ? "interrupted"
-                              : "talker"
-                        }
+                        key={e.generation_id}
+                        kind={blockKind}
                         startMs={e.started_at}
-                        endMs={e.complete_at ?? now}
+                        endMs={endMs}
                         now={now}
-                        selected={selectedKey === `assistant:${e.generation_id}`}
+                        selected={selectedKey === key}
                         label={e.generation_id.slice(0, 8)}
-                        onClick={() => onSelect(`assistant:${e.generation_id}`)}
+                        onClick={() => onSelect(key)}
                       />
-                    ) : null,
-                  )}
+                    );
+                  })}
             </div>
           </div>
         ))}

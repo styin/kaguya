@@ -157,7 +157,10 @@ impl RuntimeConfig {
 
     /// Pin child startup scope after read-only manifest validation. These values
     /// override both inherited environment and per-process overrides.
-    pub fn set_instance_session(&mut self, scope: kaguya_protocol::session_scope::SessionScope) {
+    pub(crate) fn set_instance_session(
+        &mut self,
+        scope: kaguya_protocol::session_scope::SessionScope,
+    ) {
         let (instance_id, session_id) = (
             scope.instance_id().to_string(),
             scope.session_id().to_string(),

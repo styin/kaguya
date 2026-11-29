@@ -26,7 +26,7 @@ use kaguya_gateway::core::types::{ControlSignal, InputEvent, MetadataEvent};
 use kaguya_gateway::lifecycle::{LifecycleSupervisor, Readiness, ReconnectPolicy};
 use kaguya_gateway::rag::RagEngine;
 use kaguya_gateway::storage::events::{
-    EventStore, UserInputChannel, OUTCOME_ABANDONED, OUTCOME_COMPLETED, OUTCOME_INTERRUPTED,
+    EventOutcome, EventStore, GenerationCompletion, TriggerKind, UserInputChannel,
 };
 use kaguya_gateway::storage::KaguyaDb;
 use kaguya_gateway::telemetry::TelemetryClient;
@@ -390,7 +390,15 @@ async fn restart_recovery_marks_in_flight_records_abandoned_on_disk() {
             .unwrap();
         let g1 = store.begin_generation(&[u1.id], &[]).await.unwrap();
         store
-            .complete_generation(&g1.id, Some("hi"), OUTCOME_COMPLETED, None, None, &[], &[])
+            .complete_generation(&GenerationCompletion {
+                generation_id: g1.id.clone(),
+                outcome: EventOutcome::Completed,
+                content: Some("hi".into()),
+                unspoken_text: None,
+                interrupt_reason: None,
+                emotions: vec![],
+                retrieved_memory_ids: vec![],
+            })
             .await
             .unwrap();
 
@@ -415,9 +423,9 @@ async fn restart_recovery_marks_in_flight_records_abandoned_on_disk() {
     let conn = reopened.connection();
     let guard = conn.lock().await;
     for (id, expected) in [
-        (&done_gen, OUTCOME_COMPLETED),
-        (&active_gen, OUTCOME_ABANDONED),
-        (&active_task, OUTCOME_ABANDONED),
+        (&done_gen, EventOutcome::Completed.as_str()),
+        (&active_gen, EventOutcome::Abandoned.as_str()),
+        (&active_task, EventOutcome::Abandoned.as_str()),
     ] {
         let outcome: String = guard
             .query_row(
@@ -475,7 +483,7 @@ async fn startup_fails_closed_while_runtime_storage_errors_stay_degraded_without
             .await
             .unwrap()
             .unwrap();
-        if ev.event_type == "response_complete" {
+        if matches!(ev, MetadataEvent::ResponseComplete { .. }) {
             saw_complete = true;
             break;
         }
@@ -535,8 +543,10 @@ async fn startup_fails_closed_while_runtime_storage_errors_stay_degraded_without
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(ev.event_type, "user_input");
-    assert_eq!(ev.data["text"], "recovered after error");
+    assert!(matches!(
+        ev,
+        MetadataEvent::UserInput { ref text, .. } if text == "recovered after error"
+    ));
 
     harness.shutdown().await;
 }
@@ -569,18 +579,22 @@ async fn unavailable_talker_persists_and_echoes_both_voice_and_typed_user_inputs
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(ev.event_type, "user_input");
-        echoed.push((
-            ev.data["seq"].as_u64().unwrap(),
-            ev.data["input_id"].as_str().unwrap().to_string(),
-            ev.data["text"].as_str().unwrap().to_string(),
-            ev.data["channel"].as_str().unwrap().to_string(),
-        ));
+        let MetadataEvent::UserInput {
+            seq,
+            input_id,
+            text,
+            channel,
+            ..
+        } = ev
+        else {
+            panic!("expected user_input event, got {ev:?}");
+        };
+        echoed.push((seq, input_id, text, channel));
     }
     assert_eq!(echoed[0].2, "spoken offline");
-    assert_eq!(echoed[0].3, "voice");
+    assert_eq!(echoed[0].3, UserInputChannel::Voice);
     assert_eq!(echoed[1].2, "typed offline");
-    assert_eq!(echoed[1].3, "typed");
+    assert_eq!(echoed[1].3, UserInputChannel::Typed);
 
     let replay = harness.event_store.transcript_replay(0).await.unwrap();
     assert_eq!(replay.entries.len(), 2);
@@ -608,7 +622,14 @@ async fn duplicate_client_msg_id_echoes_existing_row_without_dispatching_second_
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(first_echo.event_type, "user_input");
+    let MetadataEvent::UserInput {
+        seq: first_seq,
+        input_id: first_input_id,
+        ..
+    } = first_echo
+    else {
+        panic!("expected user_input event, got {first_echo:?}");
+    };
 
     // Wait for first generation to finish before sending retry.
     loop {
@@ -616,7 +637,7 @@ async fn duplicate_client_msg_id_echoes_existing_row_without_dispatching_second_
             .await
             .unwrap()
             .unwrap();
-        if ev.event_type == "response_complete" {
+        if matches!(ev, MetadataEvent::ResponseComplete { .. }) {
             break;
         }
     }
@@ -634,11 +655,20 @@ async fn duplicate_client_msg_id_echoes_existing_row_without_dispatching_second_
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(second_echo.event_type, "user_input");
-    assert_eq!(second_echo.data["input_id"], first_echo.data["input_id"]);
-    assert_eq!(second_echo.data["seq"], first_echo.data["seq"]);
-    assert_eq!(second_echo.data["channel"], "typed");
-    assert!(second_echo.replay_meta.is_duplicate_echo);
+    let MetadataEvent::UserInput {
+        seq: second_seq,
+        input_id: second_input_id,
+        channel: second_channel,
+        is_duplicate_echo,
+        ..
+    } = second_echo
+    else {
+        panic!("expected user_input event, got {second_echo:?}");
+    };
+    assert_eq!(second_input_id, first_input_id);
+    assert_eq!(second_seq, first_seq);
+    assert_eq!(second_channel, UserInputChannel::Typed);
+    assert!(is_duplicate_echo);
 
     assert!(
         tokio::time::timeout(Duration::from_millis(200), harness.metadata_rx.recv())
@@ -677,7 +707,7 @@ async fn barge_in_interrupted_output_persists_unspoken_text_projects_prompt_and_
             .await
             .unwrap()
             .unwrap();
-        if ev.event_type == "sentence" {
+        if matches!(ev, MetadataEvent::Sentence { .. }) {
             break;
         }
     }
@@ -687,18 +717,22 @@ async fn barge_in_interrupted_output_persists_unspoken_text_projects_prompt_and_
         .send(InputEvent::VadSpeechStart)
         .await
         .unwrap();
-    let complete = loop {
+    let (gen_id, interrupted) = loop {
         let ev = tokio::time::timeout(Duration::from_secs(3), harness.metadata_rx.recv())
             .await
             .unwrap()
             .unwrap();
-        if ev.event_type == "response_complete" {
-            break ev;
+        if let MetadataEvent::ResponseComplete {
+            generation_id,
+            interrupted,
+            ..
+        } = ev
+        {
+            break (generation_id, interrupted);
         }
     };
-    assert_eq!(complete.data["interrupted"], true);
+    assert!(interrupted);
 
-    let gen_id = complete.data["generation_id"].as_str().unwrap();
     let conn = harness.db.connection();
     let guard = conn.lock().await;
     let (content, outcome, payload_json): (Option<String>, String, String) = guard
@@ -709,7 +743,7 @@ async fn barge_in_interrupted_output_persists_unspoken_text_projects_prompt_and_
         )
         .unwrap();
     assert_eq!(content.as_deref(), Some("Spoken part."));
-    assert_eq!(outcome, OUTCOME_INTERRUPTED);
+    assert_eq!(outcome, EventOutcome::Interrupted.as_str());
     let payload: serde_json::Value = serde_json::from_str(&payload_json).unwrap();
     assert_eq!(payload["unspoken_text"], "Unspoken tail.");
     assert_eq!(payload["interrupt_reason"], "vad_barge_in");
@@ -756,12 +790,18 @@ async fn trigger_attribution_memory_sources_soft_delete_and_compaction_invariant
             .await
             .unwrap()
             .unwrap();
-        if ev.event_type == "user_input" {
-            input_id = Some(ev.data["input_id"].as_str().unwrap().to_string());
-        } else if ev.event_type == "response_complete" {
-            gen_id = ev.data["generation_id"].as_str().unwrap().to_string();
-            gen_seq = ev.data["seq"].as_u64().unwrap();
-            break;
+        match ev {
+            MetadataEvent::UserInput { input_id: id, .. } => {
+                input_id = Some(id);
+            }
+            MetadataEvent::ResponseComplete {
+                seq, generation_id, ..
+            } => {
+                gen_id = generation_id;
+                gen_seq = seq;
+                break;
+            }
+            _ => {}
         }
     }
     let input_id = input_id.unwrap();
@@ -774,7 +814,7 @@ async fn trigger_attribution_memory_sources_soft_delete_and_compaction_invariant
         .unwrap();
     assert_eq!(triggers.len(), 1);
     assert_eq!(triggers[0].id, input_id);
-    assert_eq!(triggers[0].kind, "user_input");
+    assert_eq!(triggers[0].kind, TriggerKind::UserInput);
 
     let conn = harness.db.connection();
     {
@@ -871,8 +911,8 @@ async fn complete_generation_write_failure_does_not_fabricate_ws_complete_or_per
             .await
             .unwrap()
             .unwrap();
-        if ev.event_type == "sentence" {
-            break ev.data["generation_id"].as_str().unwrap().to_string();
+        if let MetadataEvent::Sentence { generation_id, .. } = ev {
+            break generation_id;
         }
     };
 
@@ -893,7 +933,7 @@ async fn complete_generation_write_failure_does_not_fabricate_ws_complete_or_per
     let fabricated = tokio::time::timeout(Duration::from_millis(250), async {
         loop {
             let ev = harness.metadata_rx.recv().await.unwrap();
-            if ev.event_type == "response_complete" {
+            if matches!(ev, MetadataEvent::ResponseComplete { .. }) {
                 return ev;
             }
         }
@@ -949,8 +989,8 @@ async fn p3_begin_generation_write_failure_leaves_active_generation_untouched() 
             .await
             .unwrap()
             .unwrap();
-        if ev.event_type == "sentence" {
-            break ev.data["generation_id"].as_str().unwrap().to_string();
+        if let MetadataEvent::Sentence { generation_id, .. } = ev {
+            break generation_id;
         }
     };
 
@@ -989,18 +1029,26 @@ async fn p3_begin_generation_write_failure_leaves_active_generation_untouched() 
     }
     harness.release_complete.notify_one();
 
-    let completed = tokio::time::timeout(Duration::from_secs(3), async {
+    let (interrupted, content) = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let ev = harness.metadata_rx.recv().await.unwrap();
-            if ev.event_type == "response_complete" && ev.data["generation_id"] == gen1_id {
-                return ev;
+            if let MetadataEvent::ResponseComplete {
+                generation_id,
+                interrupted,
+                content,
+                ..
+            } = ev
+            {
+                if generation_id == gen1_id {
+                    return (interrupted, content);
+                }
             }
         }
     })
     .await
     .unwrap();
-    assert_eq!(completed.data["interrupted"], false);
-    assert_eq!(completed.data["content"], "Still streaming generation one.");
+    assert!(!interrupted);
+    assert_eq!(content.as_deref(), Some("Still streaming generation one."));
 
     let conn = harness.db.connection();
     let outcome: Option<String> = {
@@ -1013,7 +1061,7 @@ async fn p3_begin_generation_write_failure_leaves_active_generation_untouched() 
             )
             .unwrap()
     };
-    assert_eq!(outcome.as_deref(), Some(OUTCOME_COMPLETED));
+    assert_eq!(outcome.as_deref(), Some(EventOutcome::Completed.as_str()));
 
     harness.shutdown().await;
 }
@@ -1039,8 +1087,8 @@ async fn preempting_active_generation_includes_interrupted_spoken_text_in_next_p
             .await
             .unwrap()
             .unwrap();
-        if ev.event_type == "sentence" {
-            break ev.data["generation_id"].as_str().unwrap().to_string();
+        if let MetadataEvent::Sentence { generation_id, .. } = ev {
+            break generation_id;
         }
     };
 
@@ -1058,7 +1106,10 @@ async fn preempting_active_generation_includes_interrupted_spoken_text_in_next_p
             .await
             .unwrap()
             .unwrap();
-        if ev.event_type == "response_complete" && ev.data["generation_id"] != gen1_id {
+        if matches!(
+            ev,
+            MetadataEvent::ResponseComplete { ref generation_id, .. } if generation_id != &gen1_id
+        ) {
             break;
         }
     }
@@ -1166,7 +1217,15 @@ mod ws_replay {
             .await
             .unwrap();
         event_store
-            .complete_generation(&g1.id, Some("hi!"), OUTCOME_COMPLETED, None, None, &[], &[])
+            .complete_generation(&GenerationCompletion {
+                generation_id: g1.id.clone(),
+                outcome: EventOutcome::Completed,
+                content: Some("hi!".into()),
+                unspoken_text: None,
+                interrupt_reason: None,
+                emotions: vec![],
+                retrieved_memory_ids: vec![],
+            })
             .await
             .unwrap();
         let g2 = event_store
@@ -1212,21 +1271,21 @@ mod ws_replay {
             &g2.id,
             &[TriggerRef {
                 id: u1.id.clone(),
-                kind: "user_input".into(),
+                kind: TriggerKind::UserInput,
             }],
         );
         output.send_sentence(&g1.id, "stale completed gen sentence");
         output.send_sentence(&g2.id, "live in-flight sentence");
         let completed_g2_seq = event_store
-            .complete_generation(
-                &g2.id,
-                Some("live in-flight sentence"),
-                OUTCOME_COMPLETED,
-                None,
-                None,
-                &[],
-                &[],
-            )
+            .complete_generation(&GenerationCompletion {
+                generation_id: g2.id.clone(),
+                outcome: EventOutcome::Completed,
+                content: Some("live in-flight sentence".into()),
+                unspoken_text: None,
+                interrupt_reason: None,
+                emotions: vec![],
+                retrieved_memory_ids: vec![],
+            })
             .await
             .unwrap()
             .unwrap();
@@ -1258,7 +1317,7 @@ mod ws_replay {
         let entries2 = replay2["data"]["entries"].as_array().unwrap();
         assert_eq!(entries2.len(), 1);
         assert_eq!(entries2[0]["generation_id"], g2.id);
-        assert_eq!(entries2[0]["outcome"], OUTCOME_COMPLETED);
+        assert_eq!(entries2[0]["outcome"], EventOutcome::Completed.as_str());
 
         let mut ws3 =
             RawWsClient::connect(addr, &format!("/ws?since_seq={completed_g2_seq}")).await;
@@ -1401,15 +1460,15 @@ mod ws_replay {
         let full = "First sentence before connect. Second sentence after connect.";
         let emotions = vec!["joy".to_string()];
         let seq = event_store
-            .complete_generation(
-                &g1.id,
-                Some(full),
-                OUTCOME_COMPLETED,
-                None,
-                None,
-                &emotions,
-                &[],
-            )
+            .complete_generation(&GenerationCompletion {
+                generation_id: g1.id.clone(),
+                outcome: EventOutcome::Completed,
+                content: Some(full.into()),
+                unspoken_text: None,
+                interrupt_reason: None,
+                emotions: emotions.clone(),
+                retrieved_memory_ids: vec![],
+            })
             .await
             .unwrap()
             .unwrap();

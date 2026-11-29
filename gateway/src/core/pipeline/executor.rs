@@ -102,8 +102,11 @@ impl<'a> ActionExecutor<'a> {
                     .talker
                     .dispatch(context, trigger_ids, self.talker_output_tx.clone())
                     .await;
-                self.state.active_gen = Some(token);
-                self.state.active_generation_id = Some(generation_id);
+                if let Some(active) = self.state.active_generation_mut(&generation_id) {
+                    active.cancel_token = Some(token);
+                } else {
+                    token.cancel();
+                }
             }
 
             PipelineAction::BargeIn { generation_id } => {

@@ -10,10 +10,71 @@ use kaguya_protocol::proto;
 
 use super::{ids, KaguyaDb};
 
-pub const OUTCOME_COMPLETED: &str = "completed";
-pub const OUTCOME_INTERRUPTED: &str = "interrupted";
-pub const OUTCOME_FAILED: &str = "failed";
-pub const OUTCOME_ABANDONED: &str = "abandoned";
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventOutcome {
+    Completed,
+    Interrupted,
+    Failed,
+    Abandoned,
+}
+
+impl EventOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Interrupted => "interrupted",
+            Self::Failed => "failed",
+            Self::Abandoned => "abandoned",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Result<Self> {
+        match s {
+            "completed" => Ok(Self::Completed),
+            "interrupted" => Ok(Self::Interrupted),
+            "failed" => Ok(Self::Failed),
+            "abandoned" => Ok(Self::Abandoned),
+            other => anyhow::bail!("invalid event outcome in SQLite: {other}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerKind {
+    UserInput,
+    ToolResult,
+    ReasonerStep,
+    ReasonerResult,
+    ReasonerFailure,
+    SilenceTrigger,
+}
+
+impl TriggerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UserInput => "user_input",
+            Self::ToolResult => "tool_result",
+            Self::ReasonerStep => "reasoner_step",
+            Self::ReasonerResult => "reasoner_result",
+            Self::ReasonerFailure => "reasoner_failure",
+            Self::SilenceTrigger => "silence_trigger",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Result<Self> {
+        match s {
+            "user_input" => Ok(Self::UserInput),
+            "tool_result" => Ok(Self::ToolResult),
+            "reasoner_step" => Ok(Self::ReasonerStep),
+            "reasoner_result" => Ok(Self::ReasonerResult),
+            "reasoner_failure" => Ok(Self::ReasonerFailure),
+            "silence_trigger" => Ok(Self::SilenceTrigger),
+            other => anyhow::bail!("invalid trigger kind in SQLite: {other}"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,13 +86,13 @@ pub enum UserInputChannel {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TriggerRef {
     pub id: String,
-    pub kind: String,
+    pub kind: TriggerKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TriggerRecord {
     pub id: String,
-    pub kind: String,
+    pub kind: TriggerKind,
     pub content: Option<String>,
 }
 
@@ -118,7 +179,7 @@ pub enum ReplayEntry {
         triggered_by: Vec<TriggerRef>,
         content: Option<String>,
         emotions: Vec<String>,
-        outcome: Option<String>,
+        outcome: Option<EventOutcome>,
         created_at_ms: i64,
         completed_at_ms: Option<i64>,
     },
@@ -131,16 +192,16 @@ pub struct TranscriptReplay {
     pub terminal_generation_ids: HashSet<String>,
 }
 
-/// Parameters to finalize a superseded in-flight generation atomically when
-/// starting its replacement generation.
-#[derive(Debug, Clone, Copy)]
-pub struct PreemptGeneration<'a> {
-    pub generation_id: &'a str,
-    pub content: Option<&'a str>,
-    pub unspoken_text: Option<&'a str>,
-    pub interrupt_reason: Option<&'a str>,
-    pub emotions: &'a [String],
-    pub retrieved_memory_ids: &'a [String],
+/// Parameters to finalize an in-flight `generation` record in `event_records`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerationCompletion {
+    pub generation_id: String,
+    pub outcome: EventOutcome,
+    pub content: Option<String>,
+    pub unspoken_text: Option<String>,
+    pub interrupt_reason: Option<String>,
+    pub emotions: Vec<String>,
+    pub retrieved_memory_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,7 +254,7 @@ impl EventStore {
             "UPDATE event_records
              SET outcome = ?1, completed_at_ms = COALESCE(completed_at_ms, ?2)
              WHERE session_id = ?3 AND outcome IS NULL",
-            params![OUTCOME_ABANDONED, now, self.session_id],
+            params![EventOutcome::Abandoned.as_str(), now, self.session_id],
         )?;
         Ok(updated)
     }
@@ -236,7 +297,7 @@ impl EventStore {
                 self.session_id,
                 normalized_client_id,
                 text,
-                OUTCOME_COMPLETED,
+                EventOutcome::Completed.as_str(),
                 payload,
                 now,
             ],
@@ -311,7 +372,7 @@ impl EventStore {
         trigger_ids: &[String],
         retrieved_memory_ids: &[String],
         before_seq: Option<u64>,
-        preempt: Option<PreemptGeneration<'_>>,
+        preempt: Option<&GenerationCompletion>,
     ) -> Result<BegunGeneration> {
         anyhow::ensure!(
             !trigger_ids.is_empty(),
@@ -321,23 +382,20 @@ impl EventStore {
         let mut guard = conn.lock().await;
         let tx = guard.transaction()?;
         let preempted = match preempt {
-            Some(prev) => finalize_generation_tx(
-                &tx,
-                &self.session_id,
-                prev.generation_id,
-                prev.content,
-                OUTCOME_INTERRUPTED,
-                prev.unspoken_text,
-                prev.interrupt_reason,
-                prev.emotions,
-                prev.retrieved_memory_ids,
-            )?
-            .map(|seq| FinalizedGeneration {
-                seq,
-                generation_id: prev.generation_id.to_string(),
-                content: prev.content.map(str::to_string),
-                emotions: prev.emotions.to_vec(),
-            }),
+            Some(prev) => {
+                anyhow::ensure!(
+                    prev.outcome == EventOutcome::Interrupted,
+                    "preempted generation must have interrupted outcome"
+                );
+                finalize_generation_tx(&tx, &self.session_id, prev)?.map(|seq| {
+                    FinalizedGeneration {
+                        seq,
+                        generation_id: prev.generation_id.clone(),
+                        content: prev.content.clone(),
+                        emotions: prev.emotions.clone(),
+                    }
+                })
+            }
             None => None,
         };
         let history =
@@ -355,27 +413,11 @@ impl EventStore {
     /// Finalize an in-flight `generation` record. Returns its `seq` when updated.
     pub async fn complete_generation(
         &self,
-        generation_id: &str,
-        content: Option<&str>,
-        outcome: &str,
-        unspoken_text: Option<&str>,
-        interrupt_reason: Option<&str>,
-        emotions: &[String],
-        retrieved_memory_ids: &[String],
+        completion: &GenerationCompletion,
     ) -> Result<Option<u64>> {
         let conn = self.db.connection();
         let guard = conn.lock().await;
-        finalize_generation_tx(
-            &guard,
-            &self.session_id,
-            generation_id,
-            content,
-            outcome,
-            unspoken_text,
-            interrupt_reason,
-            emotions,
-            retrieved_memory_ids,
-        )
+        finalize_generation_tx(&guard, &self.session_id, completion)
     }
 
     /// Record a Talker `ToolRequest` (`req_...`). If `rejected_error` is `Some`,
@@ -398,7 +440,7 @@ impl EventStore {
         let conn = self.db.connection();
         let mut guard = conn.lock().await;
         let tx = guard.transaction()?;
-        let req_outcome = rejected_error.map(|_| OUTCOME_FAILED);
+        let req_outcome = rejected_error.map(|_| EventOutcome::Failed.as_str());
         let req_completed = rejected_error.map(|_| now);
         tx.execute(
             "INSERT INTO event_records (
@@ -432,7 +474,7 @@ impl EventStore {
                     self.session_id,
                     req_id,
                     err,
-                    OUTCOME_FAILED,
+                    EventOutcome::Failed.as_str(),
                     res_payload,
                     now
                 ],
@@ -475,7 +517,12 @@ impl EventStore {
             "UPDATE event_records
              SET outcome = ?1, completed_at_ms = ?2
              WHERE id = ?3 AND session_id = ?4 AND outcome IS NULL",
-            params![OUTCOME_COMPLETED, now, request_id, self.session_id],
+            params![
+                EventOutcome::Completed.as_str(),
+                now,
+                request_id,
+                self.session_id
+            ],
         )?;
         tx.execute(
             "INSERT INTO event_records (
@@ -487,7 +534,7 @@ impl EventStore {
                 self.session_id,
                 request_id,
                 content,
-                OUTCOME_COMPLETED,
+                EventOutcome::Completed.as_str(),
                 payload,
                 now
             ],
@@ -536,7 +583,7 @@ impl EventStore {
                 self.session_id,
                 task_id,
                 description,
-                OUTCOME_COMPLETED,
+                EventOutcome::Completed.as_str(),
                 now
             ],
         )?;
@@ -558,7 +605,12 @@ impl EventStore {
             "UPDATE event_records
              SET outcome = ?1, completed_at_ms = ?2
              WHERE id = ?3 AND session_id = ?4 AND outcome IS NULL",
-            params![OUTCOME_COMPLETED, now, task_id, self.session_id],
+            params![
+                EventOutcome::Completed.as_str(),
+                now,
+                task_id,
+                self.session_id
+            ],
         )?;
         tx.execute(
             "INSERT INTO event_records (
@@ -570,7 +622,7 @@ impl EventStore {
                 self.session_id,
                 task_id,
                 summary,
-                OUTCOME_COMPLETED,
+                EventOutcome::Completed.as_str(),
                 now
             ],
         )?;
@@ -595,7 +647,7 @@ impl EventStore {
             "UPDATE event_records
              SET outcome = ?1, completed_at_ms = ?2
              WHERE id = ?3 AND session_id = ?4 AND outcome IS NULL",
-            params![OUTCOME_FAILED, now, task_id, self.session_id],
+            params![EventOutcome::Failed.as_str(), now, task_id, self.session_id],
         )?;
         tx.execute(
             "INSERT INTO event_records (
@@ -607,7 +659,7 @@ impl EventStore {
                 self.session_id,
                 task_id,
                 message,
-                OUTCOME_FAILED,
+                EventOutcome::Failed.as_str(),
                 payload,
                 now
             ],
@@ -625,7 +677,7 @@ impl EventStore {
             "UPDATE event_records
              SET outcome = ?1, completed_at_ms = ?2
              WHERE session_id = ?3 AND kind IN ('task', 'tool_request') AND outcome IS NULL",
-            params![OUTCOME_INTERRUPTED, now, self.session_id],
+            params![EventOutcome::Interrupted.as_str(), now, self.session_id],
         )?;
         Ok(updated)
     }
@@ -650,7 +702,13 @@ impl EventStore {
                 id, session_id, kind, parent_id, client_msg_id, content,
                 outcome, payload_json, created_at_ms, completed_at_ms
              ) VALUES (?1, ?2, 'silence_trigger', NULL, NULL, NULL, ?3, ?4, ?5, ?5)",
-            params![id, self.session_id, OUTCOME_COMPLETED, payload, now],
+            params![
+                id,
+                self.session_id,
+                EventOutcome::Completed.as_str(),
+                payload,
+                now
+            ],
         )?;
         let seq = guard.last_insert_rowid() as u64;
         Ok(RecordedEvent { seq, id })
@@ -675,7 +733,7 @@ impl EventStore {
                 id,
                 self.session_id,
                 summary,
-                OUTCOME_COMPLETED,
+                EventOutcome::Completed.as_str(),
                 payload,
                 now
             ],
@@ -694,15 +752,19 @@ impl EventStore {
              WHERE gt.generation_id = ?1
              ORDER BY gt.ordinal ASC",
         )?;
-        let rows = stmt.query_map(params![generation_id], |row| {
-            Ok(TriggerRecord {
-                id: row.get(0)?,
-                kind: row.get(1)?,
-                content: row.get(2)?,
-            })
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+        let mut rows = stmt.query(params![generation_id])?;
+        let mut triggers = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let kind_raw: String = row.get(1)?;
+            let content: Option<String> = row.get(2)?;
+            triggers.push(TriggerRecord {
+                id,
+                kind: TriggerKind::from_db_str(&kind_raw)?,
+                content,
+            });
+        }
+        Ok(triggers)
     }
 
     /// Project the prompt history window from `event_records`: latest non-deleted
@@ -799,7 +861,7 @@ impl EventStore {
             let id: String = row.get(1)?;
             let kind: String = row.get(2)?;
             let content: Option<String> = row.get(3)?;
-            let outcome: Option<String> = row.get(4)?;
+            let outcome_raw: Option<String> = row.get(4)?;
             let payload_json: String = row.get(5)?;
             let created_at_ms: i64 = row.get(6)?;
             let completed_at_ms: Option<i64> = row.get(7)?;
@@ -818,6 +880,10 @@ impl EventStore {
                     });
                 }
                 "generation" => {
+                    let outcome = outcome_raw
+                        .as_deref()
+                        .map(EventOutcome::from_db_str)
+                        .transpose()?;
                     if outcome.is_some() {
                         terminal_generation_ids.insert(id.clone());
                     }
@@ -880,37 +946,41 @@ fn insert_generation_tx(
     Ok(RecordedEvent { seq, id })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn finalize_generation_tx(
     conn: &rusqlite::Connection,
     session_id: &str,
-    generation_id: &str,
-    content: Option<&str>,
-    outcome: &str,
-    unspoken_text: Option<&str>,
-    interrupt_reason: Option<&str>,
-    emotions: &[String],
-    retrieved_memory_ids: &[String],
+    completion: &GenerationCompletion,
 ) -> Result<Option<u64>> {
     let now = now_ms();
     let payload = serde_json::to_string(&GenerationPayload {
-        unspoken_text: unspoken_text.filter(|s| !s.is_empty()).map(str::to_string),
-        interrupt_reason: interrupt_reason.map(str::to_string),
-        emotions: emotions.to_vec(),
-        retrieved_memory_ids: retrieved_memory_ids.to_vec(),
+        unspoken_text: completion
+            .unspoken_text
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        interrupt_reason: completion.interrupt_reason.clone(),
+        emotions: completion.emotions.clone(),
+        retrieved_memory_ids: completion.retrieved_memory_ids.clone(),
     })?;
     let updated = conn.execute(
         "UPDATE event_records
          SET content = ?1, outcome = ?2, payload_json = ?3, completed_at_ms = ?4
          WHERE id = ?5 AND session_id = ?6 AND kind = 'generation' AND outcome IS NULL",
-        params![content, outcome, payload, now, generation_id, session_id],
+        params![
+            completion.content,
+            completion.outcome.as_str(),
+            payload,
+            now,
+            completion.generation_id,
+            session_id
+        ],
     )?;
     if updated == 0 {
         return Ok(None);
     }
     let seq: i64 = conn.query_row(
         "SELECT seq FROM event_records WHERE id = ?1",
-        params![generation_id],
+        params![completion.generation_id],
         |row| row.get(0),
     )?;
     Ok(Some(seq as u64))
@@ -1015,7 +1085,8 @@ fn query_recent_for_prompt(
                 name: String::new(),
             }),
             "generation" => {
-                let content = if row.outcome.as_deref() == Some(OUTCOME_INTERRUPTED) {
+                let content = if row.outcome.as_deref() == Some(EventOutcome::Interrupted.as_str())
+                {
                     format!("{text} [interrupted]")
                 } else {
                     text
@@ -1063,14 +1134,17 @@ fn load_trigger_refs(
     stmt: &mut rusqlite::Statement<'_>,
     generation_id: &str,
 ) -> Result<Vec<TriggerRef>> {
-    let rows = stmt.query_map(params![generation_id], |row| {
-        Ok(TriggerRef {
-            id: row.get(0)?,
-            kind: row.get(1)?,
-        })
-    })?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(Into::into)
+    let mut rows = stmt.query(params![generation_id])?;
+    let mut refs = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let kind_raw: String = row.get(1)?;
+        refs.push(TriggerRef {
+            id,
+            kind: TriggerKind::from_db_str(&kind_raw)?,
+        });
+    }
+    Ok(refs)
 }
 
 fn now_ms() -> i64 {
@@ -1102,15 +1176,15 @@ mod tests {
             .await
             .unwrap();
         store
-            .complete_generation(
-                &gen.id,
-                Some("hello back"),
-                OUTCOME_COMPLETED,
-                None,
-                None,
-                &["joy".into()],
-                &["mem-1".into()],
-            )
+            .complete_generation(&GenerationCompletion {
+                generation_id: gen.id.clone(),
+                outcome: EventOutcome::Completed,
+                content: Some("hello back".into()),
+                unspoken_text: None,
+                interrupt_reason: None,
+                emotions: vec!["joy".into()],
+                retrieved_memory_ids: vec!["mem-1".into()],
+            })
             .await
             .unwrap();
 
@@ -1192,15 +1266,15 @@ mod tests {
                 .unwrap();
             let g1 = store.begin_generation(&[u1.id], &[]).await.unwrap();
             store
-                .complete_generation(
-                    &g1.id,
-                    Some("done"),
-                    OUTCOME_COMPLETED,
-                    None,
-                    None,
-                    &[],
-                    &[],
-                )
+                .complete_generation(&GenerationCompletion {
+                    generation_id: g1.id.clone(),
+                    outcome: EventOutcome::Completed,
+                    content: Some("done".into()),
+                    unspoken_text: None,
+                    interrupt_reason: None,
+                    emotions: vec![],
+                    retrieved_memory_ids: vec![],
+                })
                 .await
                 .unwrap();
 
@@ -1244,9 +1318,9 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(g1_outcome, OUTCOME_COMPLETED);
-        assert_eq!(g2_outcome, OUTCOME_ABANDONED);
-        assert_eq!(t1_outcome, OUTCOME_ABANDONED);
+        assert_eq!(g1_outcome, EventOutcome::Completed.as_str());
+        assert_eq!(g2_outcome, EventOutcome::Abandoned.as_str());
+        assert_eq!(t1_outcome, EventOutcome::Abandoned.as_str());
 
         drop(guard);
         drop(conn);
@@ -1266,7 +1340,15 @@ mod tests {
             .unwrap();
         let g1 = store.begin_generation(&[u1.id], &[]).await.unwrap();
         store
-            .complete_generation(&g1.id, Some("a1"), OUTCOME_COMPLETED, None, None, &[], &[])
+            .complete_generation(&GenerationCompletion {
+                generation_id: g1.id.clone(),
+                outcome: EventOutcome::Completed,
+                content: Some("a1".into()),
+                unspoken_text: None,
+                interrupt_reason: None,
+                emotions: vec![],
+                retrieved_memory_ids: vec![],
+            })
             .await
             .unwrap();
         let _cmp = store
@@ -1280,15 +1362,15 @@ mod tests {
             .unwrap();
         let g2 = store.begin_generation(&[u2.id], &[]).await.unwrap();
         store
-            .complete_generation(
-                &g2.id,
-                Some("a2"),
-                OUTCOME_INTERRUPTED,
-                Some("rest"),
-                Some("vad_barge_in"),
-                &[],
-                &[],
-            )
+            .complete_generation(&GenerationCompletion {
+                generation_id: g2.id.clone(),
+                outcome: EventOutcome::Interrupted,
+                content: Some("a2".into()),
+                unspoken_text: Some("rest".into()),
+                interrupt_reason: Some("vad_barge_in".into()),
+                emotions: vec![],
+                retrieved_memory_ids: vec![],
+            })
             .await
             .unwrap();
         let _u3 = store
@@ -1324,15 +1406,15 @@ mod tests {
             .await
             .unwrap();
         events
-            .complete_generation(
-                &g1.id,
-                Some("Noted."),
-                OUTCOME_COMPLETED,
-                None,
-                None,
-                &[],
-                &[],
-            )
+            .complete_generation(&GenerationCompletion {
+                generation_id: g1.id.clone(),
+                outcome: EventOutcome::Completed,
+                content: Some("Noted.".into()),
+                unspoken_text: None,
+                interrupt_reason: None,
+                emotions: vec![],
+                retrieved_memory_ids: vec![],
+            })
             .await
             .unwrap();
 

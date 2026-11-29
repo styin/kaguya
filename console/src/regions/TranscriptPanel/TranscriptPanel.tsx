@@ -1,11 +1,13 @@
 import { useMemo } from "react";
 import {
   actions,
+  entryBody,
+  entryKey,
   selectTranscript,
   useStore,
 } from "../../store";
 import { TimelineStrip } from "./TimelineStrip";
-import { TranscriptRow, entryBody, entryKey } from "./TranscriptRow";
+import { TranscriptRow } from "./TranscriptRow";
 import "./transcriptpanel.css";
 
 export function TranscriptPanel() {
