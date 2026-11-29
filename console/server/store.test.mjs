@@ -270,6 +270,73 @@ test("reconnecting Console to a new session resets cursor to since_seq=0 and hyd
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(store.selectTranscript(store.getState().events).length, 2);
     client.close();
+
+    // Remounting a fresh WS client against the existing singleton store (e.g. StrictMode)
+    // still detects a switch back to Session A and resets the cursor to since_seq=0.
+    FakeWebSocket.activeIndex = 0;
+    FakeWebSocket.sessions[0].entries = [
+      { kind: "user_input", seq: 1, input_id: "inp_a1", text: "back to A", channel: "typed", created_at_ms: 2000 },
+    ];
+    const beforeRemount = FakeWebSocket.instances.length;
+    const remounted = createWsClient({
+      onStatus: store.actions.setWsStatus,
+      onMessage: (msg) => store.actions.recordWsIn(msg),
+      getSinceSeq: () => {
+        const cur = store.getState();
+        return store.selectReconnectSinceSeq(cur.events, cur.lastSeq);
+      },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(FakeWebSocket.instances[beforeRemount].url, "ws://127.0.0.1:8080/ws?since_seq=2");
+    assert.equal(FakeWebSocket.instances[beforeRemount + 1].url, "ws://127.0.0.1:8080/ws");
+    assert.equal(store.selectTranscript(store.getState().events).length, 1);
+    assert.equal(store.selectTranscript(store.getState().events)[0].text, "back to A");
+    remounted.close();
+  } finally {
+    globalThis.WebSocket = prevWs;
+  }
+});
+
+test("ws client ignores malformed JSON without swallowing onMessage errors", () => {
+  class SyncSocket {
+    static OPEN = 1;
+    static last = null;
+    constructor(url) {
+      this.url = url;
+      this.readyState = SyncSocket.OPEN;
+      this.onmessage = null;
+      this.onclose = null;
+      this.onopen = null;
+      this.onerror = null;
+      SyncSocket.last = this;
+    }
+    send() {}
+    close() {
+      this.readyState = 3;
+    }
+  }
+  const prevWs = globalThis.WebSocket;
+  globalThis.WebSocket = SyncSocket;
+  try {
+    const client = createWsClient({
+      onStatus: () => {},
+      onMessage: () => {
+        throw new Error("store failure");
+      },
+      getSinceSeq: () => 0,
+    });
+    assert.doesNotThrow(() => {
+      SyncSocket.last.onmessage({ data: "{not json" });
+    });
+    assert.throws(
+      () => {
+        SyncSocket.last.onmessage({
+          data: JSON.stringify({ event_type: "sentence", data: { generation_id: "g1", text: "hi" } }),
+        });
+      },
+      /store failure/,
+    );
+    client.close();
   } finally {
     globalThis.WebSocket = prevWs;
   }

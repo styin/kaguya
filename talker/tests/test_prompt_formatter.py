@@ -124,3 +124,12 @@ def test_unknown_history_role_is_rejected(role):
     )
     with pytest.raises(ValueError, match="Unsupported history role"):
         assemble_prompt(prompt_context, kaguya_pb2.PersonaConfig())
+
+
+def test_missing_generation_trigger_fails_closed():
+    start = kaguya_pb2.GenerationStart(
+        generation_id="gen-missing-trigger",
+        prompt_context=kaguya_pb2.PromptContext(),
+    )
+    with pytest.raises(ValueError, match="Unsupported generation trigger"):
+        assemble_generation_prompt(start, kaguya_pb2.PersonaConfig())

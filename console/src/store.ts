@@ -17,8 +17,7 @@ export interface AppState {
   events: WsEvent[];
   wsStatus: WsStatus;
   wsOpenedAt: number | null;
-  sessionIdentity: SessionInitEvent["data"] | null;
-  lastSessionKey: string | null;
+  session: { identity: SessionInitEvent["data"]; active: boolean } | null;
   lastSeq: number;
 
   selectedEntryId: string | null;
@@ -33,8 +32,7 @@ const initial: AppState = {
   events: [],
   wsStatus: "disconnected",
   wsOpenedAt: null,
-  sessionIdentity: null,
-  lastSessionKey: null,
+  session: null,
   lastSeq: 0,
   selectedEntryId: null,
   logsCollapsed: false,
@@ -102,22 +100,23 @@ function extractMessageSeq(msg: EgressMessage): number {
 }
 
 export const actions = {
-  recordWsIn(msg: EgressMessage): void {
+  recordWsIn(msg: EgressMessage): { sessionChanged: boolean } {
     const event: WsEvent = { kind: "ws_in", ts: Date.now(), msg };
     if (msg.event_type === "session_init") {
-      const sessionKey = `${msg.data.instance_id}:${msg.data.session_id}`;
-      const resetSession =
-        state.lastSessionKey !== null && state.lastSessionKey !== sessionKey;
-      const baseEvents = resetSession ? [] : state.events;
-      const baseLastSeq = resetSession ? 0 : state.lastSeq;
+      const prev = state.session?.identity;
+      const sessionChanged =
+        prev != null &&
+        (prev.instance_id !== msg.data.instance_id ||
+          prev.session_id !== msg.data.session_id);
+      const baseEvents = sessionChanged ? [] : state.events;
+      const baseLastSeq = sessionChanged ? 0 : state.lastSeq;
       setState({
         events: pushRing(baseEvents, event),
-        sessionIdentity: msg.data,
-        lastSessionKey: sessionKey,
+        session: { identity: msg.data, active: true },
         lastSeq: baseLastSeq,
-        ...(resetSession ? { selectedEntryId: null } : {}),
+        ...(sessionChanged ? { selectedEntryId: null } : {}),
       });
-      return;
+      return { sessionChanged };
     }
 
     const nextSeq = Math.max(state.lastSeq, extractMessageSeq(msg));
@@ -125,6 +124,7 @@ export const actions = {
       events: pushRing(state.events, event),
       lastSeq: nextSeq,
     });
+    return { sessionChanged: false };
   },
   recordWsOut(msg: IngressMessage): void {
     pushEvent({ kind: "ws_out", ts: Date.now(), msg });
@@ -133,7 +133,11 @@ export const actions = {
     if (status === "connected" && state.wsOpenedAt === null) {
       setState({ wsStatus: status, wsOpenedAt: Date.now() });
     } else if (status === "disconnected") {
-      setState({ wsStatus: status, wsOpenedAt: null, sessionIdentity: null });
+      setState({
+        wsStatus: status,
+        wsOpenedAt: null,
+        session: state.session ? { ...state.session, active: false } : null,
+      });
     } else {
       setState({ wsStatus: status });
     }

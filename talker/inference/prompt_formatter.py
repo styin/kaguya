@@ -153,6 +153,8 @@ def _assemble_prompt(
             parts.append(
                 _msg("user", f"[SYSTEM: {seconds}s silence since last exchange]")
             )
+        else:
+            raise ValueError(f"Unsupported generation trigger: {which!r}")
 
     # 9. Prime assistant generation
     parts.append(f"{_IM_START}assistant\n")
@@ -171,6 +173,18 @@ _ROLE_MAP = {
     kaguya_pb2.ROLE_ASSISTANT: "assistant",
     kaguya_pb2.ROLE_TOOL: "tool",
 }
+
+VALID_ROLES = frozenset(_ROLE_MAP)
+SUPPORTED_TRIGGERS = frozenset(
+    {
+        "user_input",
+        "tool_result",
+        "reasoner_result",
+        "reasoner_progress",
+        "reasoner_failure",
+        "silence",
+    }
+)
 
 
 def _role_to_str(role: kaguya_pb2.Role.ValueType) -> str:

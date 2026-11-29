@@ -342,3 +342,71 @@ async def test_client_cancel_stops_speaker_when_still_active(binding, session_re
     finally:
         await servicer.close()
         await server.stop(grace=0.5)
+
+
+@pytest.mark.asyncio
+async def test_mid_stream_invalid_input_stops_speaker_and_clears_active(
+    binding, session_ref
+):
+    speaker = _RecordingSpeaker()
+    servicer = TalkerServiceServicer(TalkerConfig(), speaker, binding)  # type: ignore[arg-type]
+    sent_first = asyncio.Event()
+
+    async def slow_stream(prompt, cancel):
+        yield "Playing now. "
+        sent_first.set()
+        await cancel.wait()
+
+    servicer._llm.stream_completion = slow_stream  # type: ignore[method-assign]
+    server, port = await _start_talker(servicer)
+    try:
+        async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
+            stub = kaguya_pb2_grpc.TalkerServiceStub(channel)
+
+            async def duplicate_start():
+                yield kaguya_pb2.TalkerInput(
+                    start=kaguya_pb2.GenerationStart(
+                        session=session_ref,
+                        generation_id="gen-bad-second",
+                        prompt_context=kaguya_pb2.PromptContext(),
+                        user_input=kaguya_pb2.UserInput(text="hi"),
+                    )
+                )
+                await asyncio.wait_for(sent_first.wait(), 2)
+                yield kaguya_pb2.TalkerInput(
+                    start=kaguya_pb2.GenerationStart(
+                        session=session_ref,
+                        generation_id="gen-dup",
+                        prompt_context=kaguya_pb2.PromptContext(),
+                        user_input=kaguya_pb2.UserInput(text="dup"),
+                    )
+                )
+
+            with pytest.raises(grpc.aio.AioRpcError) as err:
+                async for _ in stub.Converse(duplicate_start(), timeout=3):
+                    pass
+            assert err.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+            assert servicer._active_converse is None
+            assert speaker.stop_calls == 1
+    finally:
+        await servicer.close()
+        await server.stop(grace=0.5)
+
+
+@pytest.mark.asyncio
+async def test_converse_after_close_rejects_unavailable(binding, session_ref):
+    speaker = _RecordingSpeaker()
+    servicer = TalkerServiceServicer(TalkerConfig(), speaker, binding)  # type: ignore[arg-type]
+    server, port = await _start_talker(servicer)
+    try:
+        await servicer.close()
+        async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
+            stub = kaguya_pb2_grpc.TalkerServiceStub(channel)
+            with pytest.raises(grpc.aio.AioRpcError) as err:
+                await stub.Converse(
+                    _single_start(session_ref, "gen-after-close")
+                ).read()
+            assert err.value.code() == grpc.StatusCode.UNAVAILABLE
+            assert speaker.reset_calls == 0
+    finally:
+        await server.stop(grace=0.5)

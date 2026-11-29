@@ -14,7 +14,7 @@ from collections.abc import AsyncIterator
 
 import grpc
 
-from binding import AUDIO_MAGIC, InstanceSessionBinding
+from binding import AUDIO_HEADER_LEN, InstanceSessionBinding
 from config import TalkerConfig
 from proto import kaguya_pb2, kaguya_pb2_grpc
 from voice.endpointing import Endpointer
@@ -179,18 +179,11 @@ class Listener:
         codec = self._config.audio_input_codec
 
         try:
-            header = await reader.readexactly(len(AUDIO_MAGIC) + 32)
-        except asyncio.IncompleteReadError:
-            writer.close()
-            await writer.wait_closed()
-            return
-        if not self._binding.matches_audio_header(header):
-            logger.warning("Rejected audio socket with mismatched binding")
-            writer.close()
-            await writer.wait_closed()
-            return
-        logger.info("Audio client connected (codec=%s)", codec)
-        try:
+            header = await reader.readexactly(AUDIO_HEADER_LEN)
+            if not self._binding.matches_audio_header(header):
+                logger.warning("Rejected audio socket with mismatched binding")
+                return
+            logger.info("Audio client connected (codec=%s)", codec)
             while True:
                 length_bytes = await reader.readexactly(4)
                 length = struct.unpack(">I", length_bytes)[0]
@@ -206,6 +199,9 @@ class Listener:
                     self._recorder.feed_audio(pcm)
         except (asyncio.IncompleteReadError, ConnectionResetError):
             logger.info("Audio client disconnected")
+        finally:
+            writer.close()
+            await writer.wait_closed()
 
     # ── RealtimeSTT (blocking thread) ──
 

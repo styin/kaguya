@@ -13,6 +13,7 @@ import grpc
 from proto import kaguya_pb2
 
 AUDIO_MAGIC = b"KAGUYA1"
+AUDIO_HEADER_LEN = len(AUDIO_MAGIC) + 32
 
 
 def validate_identifiers(
@@ -73,7 +74,7 @@ class InstanceSessionBinding:
             )
 
     def matches_audio_header(self, header: bytes) -> bool:
-        if len(header) != len(AUDIO_MAGIC) + 32 or not header.startswith(AUDIO_MAGIC):
+        if len(header) != AUDIO_HEADER_LEN or not header.startswith(AUDIO_MAGIC):
             return False
         instance = str(
             uuid.UUID(bytes=header[len(AUDIO_MAGIC) : len(AUDIO_MAGIC) + 16])

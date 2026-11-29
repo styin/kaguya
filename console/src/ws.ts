@@ -8,7 +8,7 @@ const CLOSE_LAGGED = 1013;
 
 export type WsCallbacks = {
   onStatus: (status: WsStatus) => void;
-  onMessage: (msg: EgressMessage) => void;
+  onMessage: (msg: EgressMessage) => { sessionChanged?: boolean } | void;
   getSinceSeq: () => number;
 };
 
@@ -16,7 +16,6 @@ export function createWsClient(callbacks: WsCallbacks) {
   let ws: WebSocket | null = null;
   let attempt = 0;
   let closed = false;
-  let lastSessionKey: string | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
   function cancelPending() {
@@ -56,25 +55,16 @@ export function createWsClient(callbacks: WsCallbacks) {
 
     socket.onmessage = (ev: MessageEvent) => {
       if (socket !== ws || typeof ev.data !== "string") return;
+      let msg: EgressMessage;
       try {
-        const msg = JSON.parse(ev.data as string) as EgressMessage;
-        const sessionKey =
-          msg.event_type === "session_init"
-            ? `${msg.data.instance_id}:${msg.data.session_id}`
-            : null;
-        const sessionChanged =
-          sessionKey !== null &&
-          lastSessionKey !== null &&
-          lastSessionKey !== sessionKey;
-        if (sessionKey !== null) {
-          lastSessionKey = sessionKey;
-        }
-        callbacks.onMessage(msg);
-        if (sessionChanged && connectedSinceSeq > 0) {
-          reconnect();
-        }
+        msg = JSON.parse(ev.data as string) as EgressMessage;
       } catch {
         // ignore malformed JSON
+        return;
+      }
+      const result = callbacks.onMessage(msg);
+      if (result?.sessionChanged && connectedSinceSeq > 0) {
+        reconnect();
       }
     };
 

@@ -19,9 +19,10 @@ export default function App() {
 
   const wsRef = useRef<ReturnType<typeof createWsClient> | null>(null);
   const captureRef = useRef<CaptureHandle | null>(null);
-  const handleMessage = useCallback((msg: EgressMessage) => {
-    actions.recordWsIn(msg);
-  }, []);
+  const handleMessage = useCallback(
+    (msg: EgressMessage) => actions.recordWsIn(msg),
+    [],
+  );
 
   // Shared send channel for conversational ingress. Process/app control
   // routes use POST /api/... directly and do not flow through here.
