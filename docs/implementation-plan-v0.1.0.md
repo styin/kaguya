@@ -2,7 +2,7 @@
 
 **Version:** 0.1.0
 
-**Updated:** 2026-11-28
+**Updated:** 2026-11-30
 
 **Scope:** Existing voice-stack baseline, Gateway refactor, and the next application systems
 
@@ -288,30 +288,35 @@ current generation. Approved by the owner on 2026-10-30.
 
 This accepted follow-up runs after R1c and before R2.
 
-**Accepted direction:** The launcher owns resolution of Service Configuration
-(SC) into explicit per-service startup inputs: deployment/profile selection,
-source precedence, deployment-relative paths, identity selection, and
+**Accepted direction:** `kaguya-supervisor` is the single launcher and deployment
+resolver. It resolves Service Configuration (SC) once into explicit per-service
+startup inputs: deployment/profile selection, source precedence,
+deployment-relative paths, identity selection, capability enablement, and
 coordinated endpoints. Services validate their own inputs and construct their
 runtimes. Forwarding the original runtime-file/profile selectors for children
 to repeat deployment resolution does not satisfy this target. R1a describes
 the current selection/reload contract; R1d replaces it deliberately.
 
-- [ ] **Resolution ownership + readers:** Move deployment resolution into launcher-owned code; migrate consumers of `shared/deployment.rs` and retire redundant runtime readers/source sharing. Preserve established selector precedence, explicit-selection failure behavior, and profile replacement semantics; specify complete supported TOML behavior.
-- [ ] **Service boundary:** Define explicit startup inputs for each service. Keep component schemas, semantic validation, provider/client construction, and runtime resource ownership local. Define which defaults and credential operations remain service-local; the launcher need not interpret every provider-specific option. Gateway retains instance creation/forking, active data leases, and authoritative application state.
-- [ ] **Launch paths + bootstrap:** Make Supervisor, Console development controls, and standalone startup use the same resolution authority, or accept explicitly resolved inputs at direct service boundaries. Define initialization/fork inputs and Console/Supervisor bootstrap/proxy discovery without requiring the whole stack for standalone operation.
-- [ ] **Endpoint consistency:** Align actual service binds, client destinations, advertised endpoints, and Console/Supervisor connection information from the resolved deployment; remove fixed routing assumptions.
-- [ ] **Precedence + settings:** Define environment, `.env`, implementation-default, generated bind-value, and credential-reference precedence and prevent child inputs from unintentionally overriding resolved deployment decisions. Reconcile duplicated LLM inference/health settings and distinguish initialization-source settings from ongoing instance data settings.
-- [ ] **Launch contract:** Introduce structured executable/argument/cwd/environment launch descriptors with explicit shell use and deliberate Windows/macOS behavior. Define startup-input delivery, configuration consistency across child startup/restarts, and replace existing command strings; launch configuration remains trusted executable input.
-- [ ] **Diagnostics:** Make `validate-config` / `show-config` use the same resolution path as launch, with deployment-wide effective configuration, provenance, validation, and allowlisted/redacted output. Keep diagnostics free of process launch and instance-data writes.
-- [ ] **Platform paths:** Implement platform application-data paths behind the existing path boundary only with explicit selection, supported-host validation, and explicit data placement. Never silently fall back to portable mode.
-- [ ] **Documentation + acceptance:** Reconcile R1a's child-reload description and Gateway's configuration/composition specification with the implemented launcher boundary. Verify resolved inputs against actual startup, bind/connect agreement, managed/standalone equivalence, changed cwd/paths with spaces, conflicting inherited environment, invalid configuration, and nonmutating/redacted diagnostics across supported platforms; distinguish executed checks from remaining acceptance.
+**Locked design decisions (owner decisions, 2026-11-30):**
 
-**[OPEN]:** The startup-input carrier/schema, exact standalone and
-connection/bootstrap interfaces, complete precedence and credential contracts,
-configuration pinning versus re-resolution on restart, and launch-descriptor
-replacement. Resolver ownership is settled. Live reconfiguration, profile
-inheritance, provider frameworks, and moving every tuning value into the root
-are not implicitly included.
+- **Single resolver authority:** `kaguya-supervisor` owns all deployment resolution. Delete `shared/deployment.rs`, Gateway's duplicated topology reader (`RuntimeTopologyFile`, `validate_runtime_topology`, `endpoint_port`), and Console's hand-rolled TOML parser in `console/server/runtime-selection.mjs`. Expose a read-only `kaguya-supervisor resolve-plan` command returning typed JSON (`supervisor_addr`, Gateway WebSocket target, per-service startup payloads/launch descriptors, and redacted diagnostics) so Console is a thin consumer with zero TOML parsing.
+- **Single startup-input contract:** Both `kaguya-gateway run` and `talker/main.py` take a versioned JSON startup payload (`schema_version = 1`) via `--startup-config <path|->` as their sole runtime entry contract (no parallel standalone CLI flag contract). Managed launches pipe JSON over `stdin` (`--startup-config -`) and close `stdin`; single-service developer debugging (`kaguya-supervisor resolve-plan --service <name> > startup.json`) and future distributed launches pass a file path (`--startup-config <path>`). Python unit tests continue to construct `TalkerConfig()` directly in memory.
+- **Instance writes & Console process ownership:** Gateway remains the sole writer of instance data; `kaguya-gateway init-instance` and `fork-instance` accept explicit resolved path inputs behind deployment-aware `kaguya-supervisor init-instance` / `fork-instance` wrappers. Delete Console's duplicate `StandaloneManager` and `/api/standalone/logs/stream` in `console/server/plugin.ts`, routing per-process start/stop/restart through Supervisor's existing `/api/process/:name/*` endpoints and single `/api/logs/stream` pipeline.
+- **Precedence, single setting ownership, & minimal credentials:** Launcher selection follows CLI > `KAGUYA_RUNTIME_CONFIG`/`KAGUYA_RUNTIME_PROFILE` (stripped case-insensitively on Windows) > discovery/file `profile`. Managed launches strip inherited `KAGUYA_*` env vars (case-insensitively), disable `.env` autoload in Talker, and pass only explicit non-reserved per-process `env` entries (such as `RUST_LOG`). Remove duplicated `server.ws_addr`, `server.grpc_addr`, and `supervisor.url` from `gateway/gateway.toml`, separate `[init_templates]` (`soul_path`, `identity_path`) from runtime instance paths, and derive Talker's `llm_base_url` and `llm_server.health_url` from one LLM base URL entry in `kaguya.runtime.toml`. Support `{ env = "VAR_NAME" }` references only on explicitly secret-capable fields (failing closed when unset/empty and never printing values); defer external secret stores.
+- **Snapshot pinning & structured launch descriptors:** Supervisor pins the resolved deployment snapshot for its process lifetime so child restarts re-send the same coherent scope and endpoints (picking up deployment/manifest edits requires restarting Supervisor, while Gateway continues hot-reloading mutable instance `SOUL.md`/`IDENTITY.md`). Replace `command` / `command_win32` shell strings with structured `program` + `args` launch descriptors (plus optional `[...launch.unix]` / `[...launch.windows]` overrides), spawned with `shell = false` by default (explicit opt-in `shell = true` escape hatch; checked-in profiles stay `shell = false` without `source $HOME/.cargo/env`).
+- **Path modes:** Model `[paths]` as a typed `PathMode` enum and rename internal `portable_root` to `data_root`, implementing `Portable { portable_root }` only in R1d and failing closed on `"platform"`. Explicit `[paths] mode = "platform"` implementation is deferred to R8.
+
+Live reconfiguration, profile inheritance, provider frameworks, and moving every
+tuning value into the root remain out of scope.
+
+- [ ] **Resolution ownership + readers (#86):** Move deployment resolution into `kaguya-supervisor`; delete `shared/deployment.rs`, Gateway's duplicated `RuntimeTopologyFile`/`validate_runtime_topology`/`endpoint_port`, and Console's TOML parser in `console/server/runtime-selection.mjs`. Preserve CLI > env (Windows case-insensitive) > discovery/file precedence, explicit-selection failure behavior, and profile replacement semantics. Model `[paths]` with a typed `PathMode` enum (`Portable` only in R1d, `data_root` internally, failing closed on `"platform"`), split Gateway-only operations out of Supervisor's CLI, make `InitInstance { dry_run }` typed, and validate `listener_audio` host/port binds.
+- [ ] **Service boundary + `--startup-config <path|->`:** Define the versioned JSON startup payload (`schema_version = 1`) for Gateway (`scope`, `manifest_path`, `settings_path`, `bind`, `endpoints`, `capabilities` including `listener_enabled`/`talker_expected`/`reasoner_expected`) and Voice (`scope`, `bind`, `llm_base_url`, disabled `.env`). Gateway opens the manifest, acquires `InstanceLease`, fails closed on scope mismatch, and keeps component schemas, semantic validation, provider construction, and runtime ownership local.
+- [ ] **Launch paths, `resolve-plan`, & Console consolidation:** Implement read-only `kaguya-supervisor resolve-plan [--service <name>]` returning typed JSON (`supervisor_addr`, Gateway WebSocket target, child launch descriptors, startup payloads, redacted diagnostics). Delete Console's `StandaloneManager` and `/api/standalone/logs/stream` in `console/server/plugin.ts`, routing per-process start/stop/restart through Supervisor's `/api/process/:name/*` API and single log stream. Keep instance-data writes inside `kaguya-gateway init-instance`/`fork-instance` (taking explicit resolved path inputs) behind deployment-aware `kaguya-supervisor` wrappers.
+- [ ] **Endpoint consistency:** Align actual service binds, client destinations, advertised endpoints, and Vite dev-server proxies (`/ws`, `/health`, `/api/*`) dynamically from Supervisor's resolved plan; delete hardcoded `127.0.0.1:8080` from `console/vite.config.ts` and `SUPERVISOR_ORIGIN = "http://127.0.0.1:3001"` from `console/server/plugin.ts`.
+- [ ] **Precedence + single-owner settings:** Strip inherited `KAGUYA_*` env vars (case-insensitively on Windows) from managed children and disable `.env` autoload in managed Talker. Remove duplicated `server.ws_addr`, `server.grpc_addr`, and `supervisor.url` from `gateway/gateway.toml`, split `[init_templates]` (`soul_path`, `identity_path`) from runtime instance paths, derive Talker's `llm_base_url` and `llm_server.health_url` from one root LLM base URL, and enforce fail-closed `{ env = "VAR_NAME" }` parsing on secret-capable fields without leaking values.
+- [ ] **Launch contract + snapshot pinning:** Replace `command`/`command_win32` shell strings with structured `program` + `args` launch descriptors (optional `unix`/`windows` overrides, `shell = false` default, explicit opt-in `shell = true` escape hatch, checked-in profiles at `shell = false`), piping startup JSON over `stdin` (`--startup-config -`). Pin the resolved deployment snapshot for the Supervisor lifetime across child restarts; launch configuration remains trusted executable input.
+- [ ] **Diagnostics:** Make `kaguya-supervisor validate-config` and `show-config` share the exact resolution path as launch and `resolve-plan`, returning a typed, allowlisted, redacted diagnostics struct covering deployment-wide effective config, provenance, and validation without launching processes or writing instance data.
+- [ ] **Documentation + acceptance:** Reconcile `docs/r1a-identity.md` and `docs/spec-gateway-v0.1.0.md` with the launcher boundary and record executed vs unsupported-host checks. Verify `--startup-config <path|->` delivery (managed stdin + single-service file debugging), bind/connect and Vite-proxy agreement, Console per-process controls via Supervisor, changed cwd/paths with spaces, stripped ambient `KAGUYA_*` env and disabled `.env`, pinned restart consistency, invalid configuration errors, and nonmutating/redacted diagnostics across supported platforms; distinguish executed checks from remaining acceptance.
 
 ### R2 — Policy Management
 
@@ -473,6 +478,7 @@ requirements instead of declaring them complete from unit tests alone.
 - [ ] Verify RAG ingestion eligibility, retrieval, memory export, persona refresh and prefix prefill; measure prefill benefit rather than assuming it.
 - [ ] Verify session/task recovery across browser reconnect, Gateway restart, Supervisor restart, unavailable provider and failed persistence.
 - [ ] Build backup/export/restore and consistent whole-instance snapshot tooling, with broader disk/power/process-failure scenarios and operational recovery procedures. Preserve R1c's earlier focused identity-publication/recovery prerequisite; optimize performance only against observed requirements or measurements.
+- [ ] Implement explicit `[paths] mode = "platform"` inside Supervisor's `PathMode` resolver (per-user local data directory alongside `instance-locks`) with supported-host validation, explicit data placement, and zero silent fallback to `portable`; validate across Windows, macOS, and Linux hosts.
 - [ ] Verify authorization and workspace isolation/consistency across direct file tools and real Reasoner execution.
 - [ ] Verify full-result retrieval, targeted cancellation and cleanup without duplicate terminal outcomes or lost history.
 - [ ] Run relevant Rust/Python/TypeScript builds/tests, buf checks, browser tests and supported-host sandbox deployment checks; record results, versions and any skips.
