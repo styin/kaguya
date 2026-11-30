@@ -9,6 +9,7 @@
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
+use crate::clients::talker::TalkerEvent;
 use crate::core::input_stream::InputReceivers;
 use crate::core::narration::NarrationFilter;
 use crate::core::output::OutputManager;
@@ -80,7 +81,7 @@ async fn prepare_p3_continuation(
         output.send_response_complete(
             fin.seq,
             &fin.generation_id,
-            true,
+            EventOutcome::Interrupted,
             fin.content.as_deref(),
             &fin.emotions,
         );
@@ -94,7 +95,7 @@ pub async fn run(
     mut narration: NarrationFilter,
     mut control_rx: mpsc::Receiver<ControlSignal>,
     mut input_rx: InputReceivers,
-    mut talker_output_rx: mpsc::Receiver<proto::TalkerOutput>,
+    mut talker_output_rx: mpsc::Receiver<TalkerEvent>,
     lifecycle: &mut LifecycleSupervisor,
     telemetry: &TelemetryClient,
     silence_enabled: bool,
@@ -143,7 +144,7 @@ pub async fn run(
                             pipeline.output.send_response_complete(
                                 fin.seq,
                                 &fin.generation_id,
-                                true,
+                                EventOutcome::Interrupted,
                                 fin.content.as_deref(),
                                 &fin.emotions,
                             );
@@ -172,7 +173,49 @@ pub async fn run(
             }
 
             // ── Talker Output ──
-            Some(out) = talker_output_rx.recv() => {
+            Some(event) = talker_output_rx.recv() => {
+                let out = match event {
+                    TalkerEvent::Output(out) => out,
+                    TalkerEvent::StreamFailed {
+                        generation_id,
+                        reason,
+                    } => {
+                        if !session.is_active_generation(&generation_id) {
+                            debug!(
+                                %generation_id,
+                                active_generation_id = ?session.active_generation.as_ref().map(|g| g.id.as_str()),
+                                "dropping stale Talker stream failure"
+                            );
+                            continue;
+                        }
+                        warn!(%generation_id, %reason, "Talker stream failed; finalizing active generation");
+                        let finalized = match finalize_active_generation(
+                            event_store,
+                            &session,
+                            EventOutcome::Failed,
+                            Some(&reason),
+                        )
+                        .await
+                        {
+                            Ok(fin) => fin,
+                            Err(error) => {
+                                error!(%generation_id, %error, "failed to persist failed generation in SQLite");
+                                None
+                            }
+                        };
+                        session.cancel_active_gen();
+                        if let Some(fin) = finalized {
+                            pipeline.output.send_response_complete(
+                                fin.seq,
+                                &fin.generation_id,
+                                EventOutcome::Failed,
+                                fin.content.as_deref(),
+                                &fin.emotions,
+                            );
+                        }
+                        continue;
+                    }
+                };
                 let generation_id = &out.generation_id;
                 if !session.is_active_generation(generation_id) {
                     debug!(
@@ -404,7 +447,7 @@ pub async fn run(
                             pipeline.output.send_response_complete(
                                 fin.seq,
                                 &fin.generation_id,
-                                true,
+                                EventOutcome::Interrupted,
                                 fin.content.as_deref(),
                                 &fin.emotions,
                             );

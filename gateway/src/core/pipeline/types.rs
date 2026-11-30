@@ -222,7 +222,7 @@ pub enum PipelineAction {
     SendResponseComplete {
         seq: u64,
         generation_id: String,
-        was_interrupted: bool,
+        outcome: EventOutcome,
         content: Option<String>,
         emotions: Vec<String>,
     },

@@ -49,7 +49,8 @@ pub async fn run(
     // ── Channels ──
     let (control_tx, control_rx) = mpsc::channel::<ControlSignal>(64);
     let (input_tx, input_rx) = input_stream::create(256);
-    let (talker_output_tx, talker_output_rx) = mpsc::channel::<proto::TalkerOutput>(256);
+    let (talker_output_tx, talker_output_rx) =
+        mpsc::channel::<crate::clients::talker::TalkerEvent>(256);
     let (metadata_out_tx, _) = tokio::sync::broadcast::channel::<MetadataEvent>(256);
 
     let signal_tx = control_tx.clone();

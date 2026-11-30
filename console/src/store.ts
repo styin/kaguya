@@ -259,7 +259,7 @@ export function selectTranscript(events: WsEvent[]): TranscriptEntry[] {
         const entry = assistantById.get(m.data.generation_id);
         if (entry) {
           entry.completion = {
-            outcome: m.data.interrupted ? "interrupted" : "completed",
+            outcome: m.data.outcome,
             completed_at: ev.ts,
           };
           if (typeof m.data.content === "string" && m.data.content.trim().length > 0) {

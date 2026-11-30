@@ -29,7 +29,7 @@ export type ResponseCompleteEvent = {
   data: {
     seq: number;
     generation_id: string;
-    interrupted: boolean;
+    outcome: GenerationOutcome;
     content?: string | null;
     emotions?: string[];
   };

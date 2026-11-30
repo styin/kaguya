@@ -6,7 +6,7 @@
 use tokio::sync::broadcast;
 
 use crate::core::types::MetadataEvent;
-use crate::storage::events::{TriggerRef, UserInputChannel};
+use crate::storage::events::{EventOutcome, TriggerRef, UserInputChannel};
 
 pub struct OutputManager {
     metadata_tx: broadcast::Sender<MetadataEvent>,
@@ -48,14 +48,14 @@ impl OutputManager {
         &self,
         seq: u64,
         generation_id: &str,
-        interrupted: bool,
+        outcome: EventOutcome,
         content: Option<&str>,
         emotions: &[String],
     ) {
         let _ = self.metadata_tx.send(MetadataEvent::ResponseComplete {
             seq,
             generation_id: generation_id.to_string(),
-            interrupted,
+            outcome,
             content: content.map(str::to_string),
             emotions: emotions.to_vec(),
         });
@@ -170,7 +170,7 @@ mod tests {
                 MetadataEvent::ResponseComplete {
                     seq: 7,
                     generation_id: "gen_1".into(),
-                    interrupted: false,
+                    outcome: EventOutcome::Completed,
                     content: Some("hello".into()),
                     emotions: vec!["joy".into()],
                 },
@@ -179,7 +179,7 @@ mod tests {
                     "data": {
                         "seq": 7,
                         "generation_id": "gen_1",
-                        "interrupted": false,
+                        "outcome": "completed",
                         "content": "hello",
                         "emotions": ["joy"]
                     }

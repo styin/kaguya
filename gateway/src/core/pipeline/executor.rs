@@ -11,7 +11,7 @@ use tracing::{debug, info, warn};
 
 use crate::capabilities::RagCapability;
 use crate::clients::reasoner::ReasonerManager;
-use crate::clients::talker::TalkerClient;
+use crate::clients::talker::{TalkerClient, TalkerEvent};
 use crate::core::context;
 use crate::core::output::OutputManager;
 use crate::core::persona::Persona;
@@ -36,7 +36,7 @@ pub struct PipelineComponents<'a> {
     pub silence: &'a SilenceTimers,
     pub persona: &'a Persona,
     pub shared_persona: &'a Arc<RwLock<proto::PersonaConfig>>,
-    pub talker_output_tx: mpsc::Sender<proto::TalkerOutput>,
+    pub talker_output_tx: mpsc::Sender<TalkerEvent>,
     pub p3_tx: mpsc::Sender<InputEvent>,
 }
 
@@ -75,7 +75,7 @@ pub struct ActionExecutor<'a> {
     pub silence: &'a SilenceTimers,
     pub persona: &'a Persona,
     pub shared_persona: &'a Arc<RwLock<proto::PersonaConfig>>,
-    pub talker_output_tx: mpsc::Sender<proto::TalkerOutput>,
+    pub talker_output_tx: mpsc::Sender<TalkerEvent>,
     pub p3_tx: mpsc::Sender<InputEvent>,
     pub state: &'a mut SessionState,
 }
@@ -140,14 +140,14 @@ impl<'a> ActionExecutor<'a> {
             PipelineAction::SendResponseComplete {
                 seq,
                 generation_id,
-                was_interrupted,
+                outcome,
                 content,
                 emotions,
             } => {
                 self.output.send_response_complete(
                     seq,
                     &generation_id,
-                    was_interrupted,
+                    outcome,
                     content.as_deref(),
                     &emotions,
                 );

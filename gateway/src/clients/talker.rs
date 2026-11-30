@@ -37,6 +37,18 @@ fn trigger_name(trigger: Option<&proto::generation_start::Trigger>) -> &'static 
 
 static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Events delivered from an active Talker `Converse` stream task to the pipeline loop.
+#[derive(Debug, Clone)]
+pub enum TalkerEvent {
+    /// A validated `TalkerOutput` frame received from Talker.
+    Output(proto::TalkerOutput),
+    /// The stream failed or ended before `ResponseComplete` without external cancellation.
+    StreamFailed {
+        generation_id: String,
+        reason: String,
+    },
+}
+
 struct ActiveStream {
     stream_id: u64,
     generation_id: String,
@@ -152,7 +164,7 @@ impl TalkerClient {
         &self,
         mut ctx: proto::GenerationStart,
         trigger_ids: Vec<String>,
-        output_tx: mpsc::Sender<proto::TalkerOutput>,
+        output_tx: mpsc::Sender<TalkerEvent>,
     ) -> CancellationToken {
         ctx.session = Some(self.scope.to_proto());
         let token = CancellationToken::new();
@@ -209,6 +221,15 @@ impl TalkerClient {
                     else {
                         error!("Talker reconnect failed after policy was exhausted");
                         clear_stream_if_current(&stream_tx_arc, stream_id).await;
+                        if !child.is_cancelled() {
+                            let _ = output_tx
+                                .send(TalkerEvent::StreamFailed {
+                                    generation_id,
+                                    reason: "Talker reconnect failed after policy was exhausted"
+                                        .into(),
+                                })
+                                .await;
+                        }
                         return;
                     };
                     *inner.write().await = Some(client.clone());
@@ -234,6 +255,14 @@ impl TalkerClient {
                         connection.set_readiness(Readiness::Degraded);
                         error!("Converse failed: {e}");
                         clear_stream_if_current(&stream_tx_arc, stream_id).await;
+                        if !child.is_cancelled() {
+                            let _ = output_tx
+                                .send(TalkerEvent::StreamFailed {
+                                    generation_id,
+                                    reason: format!("Converse failed: {e}"),
+                                })
+                                .await;
+                        }
                         return;
                     }
                 }
@@ -241,6 +270,8 @@ impl TalkerClient {
 
             let mut first_output_sent = false;
             let mut first_sentence_sent = false;
+            let mut saw_complete = false;
+            let mut failure_reason: Option<String> = None;
             loop {
                 tokio::select! {
                     biased;
@@ -254,7 +285,17 @@ impl TalkerClient {
                                 if output.generation_id.is_empty() || output.generation_id != generation_id {
                                     connection.set_readiness(Readiness::Degraded);
                                     error!(%generation_id, response_generation = %output.generation_id, "Talker response generation is missing or differs from its stream");
+                                    failure_reason = Some(
+                                        "Talker response generation is missing or differs from its stream"
+                                            .into(),
+                                    );
                                     break;
+                                }
+                                if matches!(
+                                    output.payload.as_ref(),
+                                    Some(proto::talker_output::Payload::ResponseComplete(_))
+                                ) {
+                                    saw_complete = true;
                                 }
                                 if let Some(telemetry) = &telemetry {
                                     if !first_output_sent {
@@ -289,12 +330,22 @@ impl TalkerClient {
                                         );
                                     }
                                 }
-                                if output_tx.send(output).await.is_err() { break; }
+                                if output_tx.send(TalkerEvent::Output(output)).await.is_err() { break; }
                             }
-                            Ok(None) => break,
+                            Ok(None) => {
+                                if !saw_complete {
+                                    connection.set_readiness(Readiness::Degraded);
+                                    warn!(%generation_id, "Talker stream ended before ResponseComplete");
+                                    failure_reason = Some(
+                                        "Talker stream ended before ResponseComplete".into(),
+                                    );
+                                }
+                                break;
+                            }
                             Err(e) => {
                                 connection.set_readiness(Readiness::Degraded);
                                 error!("Talker stream error: {e}");
+                                failure_reason = Some(format!("Talker stream error: {e}"));
                                 break;
                             }
                         }
@@ -303,6 +354,16 @@ impl TalkerClient {
             }
 
             clear_stream_if_current(&stream_tx_arc, stream_id).await;
+            if !child.is_cancelled() {
+                if let Some(reason) = failure_reason {
+                    let _ = output_tx
+                        .send(TalkerEvent::StreamFailed {
+                            generation_id,
+                            reason,
+                        })
+                        .await;
+                }
+            }
         });
 
         token
@@ -919,8 +980,11 @@ mod tests {
             .await
             .unwrap()
         {
-            assert_eq!(event.generation_id, "generation-1");
-            outputs.push(event);
+            let TalkerEvent::Output(output) = event else {
+                panic!("unexpected StreamFailed on clean handshake: {event:?}");
+            };
+            assert_eq!(output.generation_id, "generation-1");
+            outputs.push(output);
         }
         assert_eq!(outputs.len(), 7);
         assert!(matches!(
@@ -946,15 +1010,25 @@ mod tests {
             );
             let (tx, mut rx) = mpsc::channel(4);
             client.dispatch(start_for(), vec!["inp-1".into()], tx).await;
-            let mut count = 0;
-            while tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            let mut output_count = 0;
+            let mut saw_stream_failed = false;
+            while let Some(event) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
                 .await
                 .unwrap()
-                .is_some()
             {
-                count += 1;
+                match event {
+                    TalkerEvent::Output(out) => {
+                        assert_eq!(out.generation_id, "generation-1");
+                        output_count += 1;
+                    }
+                    TalkerEvent::StreamFailed { generation_id, .. } => {
+                        assert_eq!(generation_id, "generation-1");
+                        saw_stream_failed = true;
+                    }
+                }
             }
-            assert_eq!(count, expected_outputs);
+            assert_eq!(output_count, expected_outputs);
+            assert!(saw_stream_failed);
             assert_eq!(connection.readiness(), Readiness::Degraded);
             shutdown.cancel();
         }
@@ -1135,18 +1209,25 @@ mod tests {
         while let Ok(Some(ev)) =
             tokio::time::timeout(Duration::from_millis(200), out_rx.recv()).await
         {
-            if ev.generation_id == "gen-2"
-                && matches!(
-                    ev.payload,
-                    Some(proto::talker_output::Payload::ResponseComplete(
-                        proto::ResponseComplete {
-                            was_interrupted: true,
-                        }
-                    ))
-                )
-            {
-                saw_gen2_complete = true;
-                break;
+            match ev {
+                TalkerEvent::StreamFailed { generation_id, .. } => {
+                    panic!("cancelled gen-1 must not emit StreamFailed (got {generation_id})");
+                }
+                TalkerEvent::Output(out)
+                    if out.generation_id == "gen-2"
+                        && matches!(
+                            out.payload,
+                            Some(proto::talker_output::Payload::ResponseComplete(
+                                proto::ResponseComplete {
+                                    was_interrupted: true,
+                                }
+                            ))
+                        ) =>
+                {
+                    saw_gen2_complete = true;
+                    break;
+                }
+                TalkerEvent::Output(_) => {}
             }
         }
         assert!(saw_gen2_complete);

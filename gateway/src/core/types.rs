@@ -1,6 +1,6 @@
 //! Gateway Internal Types
 
-use crate::storage::events::{TriggerKind, TriggerRef, UserInputChannel};
+use crate::storage::events::{EventOutcome, TriggerKind, TriggerRef, UserInputChannel};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -92,7 +92,7 @@ pub enum MetadataEvent {
     ResponseComplete {
         seq: u64,
         generation_id: String,
-        interrupted: bool,
+        outcome: EventOutcome,
         content: Option<String>,
         emotions: Vec<String>,
     },

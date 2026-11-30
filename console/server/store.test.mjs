@@ -28,11 +28,13 @@ test("queued output stays associated with its originating generation", () => {
     incoming(5, "sentence", { generation_id: "unknown", text: "unrelated" }),
     incoming(6, "sentence", { text: "missing provenance" }),
     incoming(7, "emotion", { generation_id: "unknown", emotion: "unrelated" }),
-    incoming(8, "response_complete", { seq: 10, generation_id: "g1", interrupted: true }),
+    incoming(8, "response_complete", { seq: 10, generation_id: "g1", outcome: "interrupted" }),
     incoming(9, "sentence", { generation_id: "g1", text: "known late output" }),
-    incoming(10, "response_complete", { seq: 11, generation_id: "g2", interrupted: false }),
+    incoming(10, "response_complete", { seq: 11, generation_id: "g2", outcome: "completed" }),
+    incoming(11, "response_started", { seq: 12, generation_id: "g3", triggered_by: [{ id: "inp_3", kind: "user_input" }] }),
+    incoming(12, "response_complete", { seq: 12, generation_id: "g3", outcome: "failed" }),
   ]);
-  assert.deepEqual(entries.map((entry) => entry.generation_id), ["g1", "g2"]);
+  assert.deepEqual(entries.map((entry) => entry.generation_id), ["g1", "g2", "g3"]);
   assert.deepEqual(entries[0].sentences.map((sentence) => sentence.text), ["delayed g1", "known late output"]);
   assert.deepEqual(entries[0].completion, { outcome: "interrupted", completed_at: 8 });
   assert.equal(store.generationDurationMs(entries[0]), 7);
@@ -42,6 +44,7 @@ test("queued output stays associated with its originating generation", () => {
   assert.equal(entries[1].emotion, "calm");
   assert.deepEqual(entries[1].completion, { outcome: "completed", completed_at: 10 });
   assert.equal(store.generationDurationMs(entries[1]), 8);
+  assert.deepEqual(entries[2].completion, { outcome: "failed", completed_at: 12 });
 });
 
 test("user rows render strictly from server-echoed user_input and deduplicate by input_id", () => {
@@ -159,7 +162,7 @@ test("response_complete reconciles missing pre-connect sentences and emotions wi
     incoming(15, "sentence", { generation_id: "g_full", text: "One." }),
     incoming(25, "sentence", { generation_id: "g_full", text: "Two." }),
     incoming(30, "emotion", { generation_id: "g_full", emotion: "calm" }),
-    incoming(40, "response_complete", { seq: 1, generation_id: "g_full", interrupted: false, content: "One. Two.", emotions: ["calm"] }),
+    incoming(40, "response_complete", { seq: 1, generation_id: "g_full", outcome: "completed", content: "One. Two.", emotions: ["calm"] }),
   ]);
   assert.deepEqual(fullStream[0].sentences, [
     { text: "One.", ts: 15 },
@@ -188,7 +191,7 @@ test("response_complete reconciles missing pre-connect sentences and emotions wi
     incoming(120, "response_complete", {
       seq: 2,
       generation_id: "g_mid",
-      interrupted: false,
+      outcome: "completed",
       content: "First sentence before connect. Second sentence after connect.",
       emotions: ["joy"],
     }),

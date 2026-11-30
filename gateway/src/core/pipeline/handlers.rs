@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::capabilities::RetrievedMemory;
 use crate::core::context;
 use crate::core::types::{ActiveTask, DispatchKind};
-use crate::storage::events::{TriggerRecord, TriggerRef, UserInputChannel};
+use crate::storage::events::{EventOutcome, TriggerRecord, TriggerRef, UserInputChannel};
 use kaguya_protocol::proto;
 
 use super::types::{BargeInSnapshot, PipelineAction, SessionState};
@@ -181,7 +181,11 @@ pub fn handle_response_complete(
     actions.push(PipelineAction::SendResponseComplete {
         seq,
         generation_id: generation_id.to_string(),
-        was_interrupted,
+        outcome: if was_interrupted {
+            EventOutcome::Interrupted
+        } else {
+            EventOutcome::Completed
+        },
         content: final_content,
         emotions,
     });
@@ -267,7 +271,6 @@ pub fn handle_tool_result(
     active_tasks: &[ActiveTask],
 ) -> Vec<PipelineAction> {
     if !talker_ready {
-        state.cancel_active_gen();
         return vec![];
     }
     let Some((gen_seq, generation_id)) = gen else {
@@ -333,7 +336,6 @@ pub fn handle_reasoner_completed(
     active_tasks: &[ActiveTask],
 ) -> Vec<PipelineAction> {
     if !talker_ready {
-        state.cancel_active_gen();
         return vec![];
     }
     let Some((gen_seq, generation_id)) = gen else {
@@ -369,7 +371,6 @@ pub fn handle_reasoner_failed(
     active_tasks: &[ActiveTask],
 ) -> Vec<PipelineAction> {
     if !talker_ready {
-        state.cancel_active_gen();
         return vec![];
     }
     let Some((gen_seq, generation_id)) = gen else {
@@ -663,7 +664,7 @@ mod tests {
             PipelineAction::SendResponseComplete {
                 seq: 15,
                 generation_id: "gen_ord".into(),
-                was_interrupted: false,
+                outcome: EventOutcome::Completed,
                 content: Some("response text".into()),
                 emotions: vec![],
             }
@@ -745,7 +746,7 @@ mod tests {
         assert!(actions.contains(&PipelineAction::SendResponseComplete {
             seq: 11,
             generation_id: "gen_int".into(),
-            was_interrupted: true,
+            outcome: EventOutcome::Interrupted,
             content: Some("partial".into()),
             emotions: vec![],
         }));
@@ -953,7 +954,8 @@ mod tests {
     fn dispatch_paths_and_gating_for_tool_reasoner_and_silence() {
         let mut state = state_with_gen("gen_user", 1);
 
-        // Tool result clears active gen when Talker is not ready.
+        // Tool result when Talker is not ready leaves active_generation untouched
+        // (matching handle_user_intent; dead Talker streams settle via StreamFailed).
         assert!(handle_tool_result(
             &mut state,
             None,
@@ -966,7 +968,10 @@ mod tests {
             &[],
         )
         .is_empty());
-        assert!(state.active_generation.is_none());
+        assert_eq!(
+            state.active_generation.as_ref().map(|g| g.id.as_str()),
+            Some("gen_user")
+        );
 
         state.begin_generation("gen_user".into(), 1, vec![], vec![]);
         let tool_actions = handle_tool_result(

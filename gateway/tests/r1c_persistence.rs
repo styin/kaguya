@@ -64,6 +64,13 @@ enum StubMode {
         spoken: &'static str,
         unspoken: &'static str,
     },
+    DropCleanMidStream {
+        partial: &'static str,
+    },
+    ErrorMidStream {
+        partial: &'static str,
+    },
+    RejectConverse,
 }
 
 struct TestTalkerServer {
@@ -93,6 +100,9 @@ impl TalkerService for TestTalkerServer {
         };
         let generation_id = start.generation_id.clone();
         self.starts.lock().unwrap().push(start);
+        if matches!(self.mode, StubMode::RejectConverse) {
+            return Err(tonic::Status::unavailable("talker rejected converse"));
+        }
         let mode = self.mode.clone();
         let barge_in_seen = Arc::clone(&self.barge_in_seen);
         let release_complete = Arc::clone(&self.release_complete);
@@ -188,6 +198,36 @@ impl TalkerService for TestTalkerServer {
                         }))
                         .await;
                 }
+                StubMode::DropCleanMidStream { partial } => {
+                    let _ = tx
+                        .send(Ok(proto::TalkerOutput {
+                            seq: 2,
+                            generation_id,
+                            payload: Some(proto::talker_output::Payload::Sentence(
+                                proto::SentenceEvent {
+                                    text: partial.into(),
+                                },
+                            )),
+                        }))
+                        .await;
+                }
+                StubMode::ErrorMidStream { partial } => {
+                    let _ = tx
+                        .send(Ok(proto::TalkerOutput {
+                            seq: 2,
+                            generation_id,
+                            payload: Some(proto::talker_output::Payload::Sentence(
+                                proto::SentenceEvent {
+                                    text: partial.into(),
+                                },
+                            )),
+                        }))
+                        .await;
+                    let _ = tx
+                        .send(Err(tonic::Status::unavailable("talker stream crashed")))
+                        .await;
+                }
+                StubMode::RejectConverse => unreachable!(),
             }
         });
         Ok(tonic::Response::new(ReceiverStream::new(rx)))
@@ -216,7 +256,7 @@ struct PipelineHarness {
     p2_tx: mpsc::Sender<InputEvent>,
     p3_tx: mpsc::Sender<InputEvent>,
     metadata_rx: broadcast::Receiver<MetadataEvent>,
-    _talker: TalkerClient,
+    talker: TalkerClient,
     converse_calls: Arc<AtomicUsize>,
     release_complete: Arc<Notify>,
     starts: Arc<StdMutex<Vec<proto::GenerationStart>>>,
@@ -356,7 +396,7 @@ impl PipelineHarness {
             p2_tx,
             p3_tx,
             metadata_rx,
-            _talker: talker,
+            talker,
             converse_calls,
             release_complete,
             starts,
@@ -717,21 +757,21 @@ async fn barge_in_interrupted_output_persists_unspoken_text_projects_prompt_and_
         .send(InputEvent::VadSpeechStart)
         .await
         .unwrap();
-    let (gen_id, interrupted) = loop {
+    let (gen_id, complete_outcome) = loop {
         let ev = tokio::time::timeout(Duration::from_secs(3), harness.metadata_rx.recv())
             .await
             .unwrap()
             .unwrap();
         if let MetadataEvent::ResponseComplete {
             generation_id,
-            interrupted,
+            outcome,
             ..
         } = ev
         {
-            break (generation_id, interrupted);
+            break (generation_id, outcome);
         }
     };
-    assert!(interrupted);
+    assert_eq!(complete_outcome, EventOutcome::Interrupted);
 
     let conn = harness.db.connection();
     let guard = conn.lock().await;
@@ -1029,25 +1069,25 @@ async fn p3_begin_generation_write_failure_leaves_active_generation_untouched() 
     }
     harness.release_complete.notify_one();
 
-    let (interrupted, content) = tokio::time::timeout(Duration::from_secs(3), async {
+    let (complete_outcome, content) = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let ev = harness.metadata_rx.recv().await.unwrap();
             if let MetadataEvent::ResponseComplete {
                 generation_id,
-                interrupted,
+                outcome,
                 content,
                 ..
             } = ev
             {
                 if generation_id == gen1_id {
-                    return (interrupted, content);
+                    return (outcome, content);
                 }
             }
         }
     })
     .await
     .unwrap();
-    assert!(!interrupted);
+    assert_eq!(complete_outcome, EventOutcome::Completed);
     assert_eq!(content.as_deref(), Some("Still streaming generation one."));
 
     let conn = harness.db.connection();
@@ -1292,7 +1332,7 @@ mod ws_replay {
         output.send_response_complete(
             completed_g2_seq,
             &g2.id,
-            false,
+            EventOutcome::Completed,
             Some("live in-flight sentence"),
             &[],
         );
@@ -1387,7 +1427,13 @@ mod ws_replay {
             )
             .unwrap();
         output.send_sentence(&g1.id, "Final answer.");
-        output.send_response_complete(g1.seq, &g1.id, false, Some("Final answer."), &[]);
+        output.send_response_complete(
+            g1.seq,
+            &g1.id,
+            EventOutcome::Completed,
+            Some("Final answer."),
+            &[],
+        );
         drop(guard);
 
         let replay = ws.next_json().await;
@@ -1473,7 +1519,13 @@ mod ws_replay {
             .unwrap()
             .unwrap();
         output.send_sentence(&g1.id, "Second sentence after connect.");
-        output.send_response_complete(seq, &g1.id, false, Some(full), &emotions);
+        output.send_response_complete(
+            seq,
+            &g1.id,
+            EventOutcome::Completed,
+            Some(full),
+            &emotions,
+        );
 
         let f1 = ws.next_json().await;
         assert_eq!(f1["event_type"], "sentence");
@@ -1549,6 +1601,151 @@ async fn stop_blocks_late_tool_and_reasoner_results_from_restarting_talker() {
     assert_eq!(child_rows, 0);
     drop(guard);
     drop(conn);
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn talker_stream_failures_finalize_generation_as_failed_and_emit_ws_outcome() {
+    for mode in [
+        StubMode::DropCleanMidStream {
+            partial: "Partial before EOF.",
+        },
+        StubMode::ErrorMidStream {
+            partial: "Partial before crash.",
+        },
+        StubMode::RejectConverse,
+    ] {
+        let mut harness = PipelineHarness::start(Some(mode.clone())).await;
+        harness
+            .p1_tx
+            .send(InputEvent::TextCommand {
+                text: "hello".into(),
+                client_msg_id: None,
+            })
+            .await
+            .unwrap();
+
+        let (gen_id, outcome) = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let ev = harness.metadata_rx.recv().await.unwrap();
+                if let MetadataEvent::ResponseComplete {
+                    generation_id,
+                    outcome,
+                    ..
+                } = ev
+                {
+                    return (generation_id, outcome);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome, EventOutcome::Failed);
+        assert_eq!(harness.talker.readiness(), Readiness::Degraded);
+
+        let db_outcome: Option<String> = {
+            let conn = harness.db.connection();
+            let guard = conn.lock().await;
+            guard
+                .query_row(
+                    "SELECT outcome FROM event_records WHERE id = ?1",
+                    rusqlite::params![gen_id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(db_outcome.as_deref(), Some(EventOutcome::Failed.as_str()));
+
+        // Option 1A: failed generations are excluded from future LLM prompt history.
+        let prompt = harness.event_store.recent_for_prompt(None).await.unwrap();
+        assert_eq!(prompt.len(), 1);
+        assert_eq!(prompt[0].content, "hello");
+
+        harness.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn p3_tool_result_when_talker_not_ready_preserves_active_generation_until_completion() {
+    let mut harness = PipelineHarness::start(Some(StubMode::HoldOpen {
+        reply: "Still speaking cleanly.",
+    }))
+    .await;
+    harness
+        .p1_tx
+        .send(InputEvent::TextCommand {
+            text: "start".into(),
+            client_msg_id: None,
+        })
+        .await
+        .unwrap();
+
+    let gen1_id = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let ev = harness.metadata_rx.recv().await.unwrap();
+            if let MetadataEvent::Sentence { generation_id, .. } = ev {
+                return generation_id;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let (req, _) = harness
+        .event_store
+        .record_tool_request(&gen1_id, "read_file", "{}", None)
+        .await
+        .unwrap();
+
+    // Talker readiness flips Degraded while gen1 is still streaming, then P3 ToolResult arrives.
+    harness.talker.set_readiness(Readiness::Degraded);
+    harness
+        .p3_tx
+        .send(InputEvent::ToolResult {
+            request_id: req.id,
+            tool_name: "read_file".into(),
+            content: "{}".into(),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Releasing gen1 must still finalize cleanly in SQLite and emit WS response_complete.
+    harness.release_complete.notify_one();
+    let (completed_id, outcome) = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let ev = harness.metadata_rx.recv().await.unwrap();
+            if let MetadataEvent::ResponseComplete {
+                generation_id,
+                outcome,
+                ..
+            } = ev
+            {
+                return (generation_id, outcome);
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(completed_id, gen1_id);
+    assert_eq!(outcome, EventOutcome::Completed);
+
+    let db_outcome: Option<String> = {
+        let conn = harness.db.connection();
+        let guard = conn.lock().await;
+        guard
+            .query_row(
+                "SELECT outcome FROM event_records WHERE id = ?1",
+                rusqlite::params![gen1_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        db_outcome.as_deref(),
+        Some(EventOutcome::Completed.as_str())
+    );
 
     harness.shutdown().await;
 }
