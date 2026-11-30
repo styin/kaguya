@@ -15,9 +15,10 @@ pub struct Embedder {
 
 impl Embedder {
     pub fn new(base_url: String, store: Arc<RagStore>) -> Self {
+        let client = crate::net::client_for_endpoint(&base_url);
         Self {
             base_url,
-            client: reqwest::Client::new(),
+            client,
             store,
             notify: Arc::new(Notify::new()),
         }

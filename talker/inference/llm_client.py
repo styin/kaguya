@@ -16,12 +16,30 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator
+from ipaddress import ip_address
+from urllib.parse import urlsplit
 
 import httpx
 
 from config import TalkerConfig
 
 logger = logging.getLogger(__name__)
+
+
+def _is_loopback_url(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname or urlsplit(f"http://{url}").hostname
+    except ValueError:
+        return False
+    if host is None:
+        return False
+    if host.casefold().rstrip(".") == "localhost":
+        return True
+    try:
+        return ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 class LLMClient:
@@ -41,7 +59,16 @@ class LLMClient:
         self._retry_delay = config.llm_retry_delay
         self._max_tokens = config.llm_max_tokens
         self._timeout = config.llm_timeout
-        self._client = httpx.AsyncClient(base_url=self._base_url, timeout=self._timeout)
+        transport = (
+            httpx.AsyncHTTPTransport(proxy=None, trust_env=True)
+            if _is_loopback_url(self._base_url)
+            else None
+        )
+        self._client = httpx.AsyncClient(
+            base_url=self._base_url,
+            timeout=self._timeout,
+            transport=transport,
+        )
 
     async def close(self) -> None:
         await self._client.aclose()

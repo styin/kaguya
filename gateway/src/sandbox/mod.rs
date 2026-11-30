@@ -51,7 +51,7 @@ struct ExecuteResponse {
 impl SandboxClient {
     pub async fn connect(base_url: impl Into<String>) -> anyhow::Result<Self> {
         let base_url = base_url.into().trim_end_matches('/').to_string();
-        let http = reqwest::Client::new();
+        let http = crate::net::client_for_endpoint(&base_url);
         let status = http
             .get(format!("{base_url}/api/sandbox/status"))
             .send()

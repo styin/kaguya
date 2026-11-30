@@ -31,7 +31,7 @@ pub async fn fetch_capability_status(endpoint: &str) -> Option<serde_json::Value
         .unwrap_or(endpoint)
         .trim_end_matches('/');
     let url = format!("{base}/capabilities/status");
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder_for_endpoint(endpoint)
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(5))
         .build()
