@@ -180,6 +180,7 @@ impl ReasonerManager {
                                         Ok(Some(event)) => {
                                             if event.task_id != tid {
                                                 connection.set_readiness(Readiness::Degraded);
+                                                agents.write().await.remove(&tid);
                                                 let _ = p3_tx.send(InputEvent::ReasonerError {
                                                     task_id: tid.clone(),
                                                     message: "Reasoner response task differs from its stream".into(),
@@ -204,6 +205,7 @@ impl ReasonerManager {
                                                     }).await;
                                                 }
                                                 Some(proto::delegate_output::Event::Completed(c)) => {
+                                                    agents.write().await.remove(&tid);
                                                     let _ = p3_tx.send(InputEvent::ReasonerCompleted {
                                                         task_id: tid.clone(),
                                                         summary: c.summary,
@@ -211,6 +213,7 @@ impl ReasonerManager {
                                                     break;
                                                 }
                                                 Some(proto::delegate_output::Event::Error(e)) => {
+                                                    agents.write().await.remove(&tid);
                                                     let _ = p3_tx.send(InputEvent::ReasonerError {
                                                         task_id: tid.clone(),
                                                         message: e.message,
@@ -223,6 +226,7 @@ impl ReasonerManager {
                                         }
                                         Ok(None) => {
                                             connection.set_readiness(Readiness::Degraded);
+                                            agents.write().await.remove(&tid);
                                             let _ = p3_tx.send(InputEvent::ReasonerError {
                                                 task_id: tid.clone(),
                                                 message: "Reasoner stream ended without a terminal result".into(),
@@ -233,6 +237,7 @@ impl ReasonerManager {
                                         Err(e) => {
                                             connection.set_readiness(Readiness::Degraded);
                                             error!("Reasoner stream error: {e}");
+                                            agents.write().await.remove(&tid);
                                             let _ = p3_tx.send(InputEvent::ReasonerError {
                                                 task_id: tid.clone(), message: e.to_string(), code: -1,
                                             }).await;
@@ -246,6 +251,7 @@ impl ReasonerManager {
                     Err(e) => {
                         connection.set_readiness(Readiness::Degraded);
                         error!("Delegate failed: {e}");
+                        agents.write().await.remove(&tid);
                         let _ = p3_tx
                             .send(InputEvent::ReasonerError {
                                 task_id: tid.clone(),
@@ -258,6 +264,7 @@ impl ReasonerManager {
             } else {
                 connection.set_readiness(Readiness::Degraded);
                 warn!(task_id = %tid, "Reasoner unavailable after connection attempts");
+                agents.write().await.remove(&tid);
                 let _ = p3_tx.send(InputEvent::ReasonerError {
                     task_id: tid.clone(),
                     message: "Reasoner unavailable after connection attempts".into(),
@@ -639,5 +646,102 @@ mod tests {
             shutdown.cancel();
             server.await.unwrap();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn completed_task_is_removed_from_active_tasks_before_p3_delivery() {
+        use kaguya_protocol::proto::reasoner_service_server::ReasonerServiceServer;
+        use tokio_stream::wrappers::TcpListenerStream;
+
+        struct ImmediateCompleteReasoner;
+
+        #[tonic::async_trait]
+        impl kaguya_protocol::proto::reasoner_service_server::ReasonerService
+            for ImmediateCompleteReasoner
+        {
+            type DelegateStream = ReceiverStream<Result<proto::DelegateOutput, tonic::Status>>;
+            type TelemetryStream = ReceiverStream<Result<proto::TelemetryEvent, tonic::Status>>;
+
+            async fn delegate(
+                &self,
+                request: tonic::Request<tonic::Streaming<proto::DelegateInput>>,
+            ) -> Result<tonic::Response<Self::DelegateStream>, tonic::Status> {
+                let first = request.into_inner().message().await?.unwrap();
+                let Some(proto::delegate_input::Payload::StartTask(task)) = first.payload else {
+                    return Err(tonic::Status::invalid_argument("missing StartTask"));
+                };
+                let (tx, rx) = mpsc::channel(2);
+                tx.send(Ok(proto::DelegateOutput {
+                    task_id: task.task_id,
+                    timestamp_ms: 0,
+                    event: Some(proto::delegate_output::Event::Completed(
+                        proto::ReasonerCompleted {
+                            summary: "done".into(),
+                        },
+                    )),
+                }))
+                .await
+                .unwrap();
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn interrupt(
+                &self,
+                _request: tonic::Request<proto::InterruptRequest>,
+            ) -> Result<tonic::Response<proto::InterruptAck>, tonic::Status> {
+                Ok(tonic::Response::new(proto::InterruptAck {}))
+            }
+
+            async fn telemetry(
+                &self,
+                _request: tonic::Request<proto::TelemetrySubscribe>,
+            ) -> Result<tonic::Response<Self::TelemetryStream>, tonic::Status> {
+                let (_tx, rx) = mpsc::channel(1);
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+        }
+
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let token = shutdown.clone();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(ReasonerServiceServer::new(ImmediateCompleteReasoner))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(tcp), token.cancelled())
+                .await
+                .unwrap();
+        });
+
+        let lifecycle = LifecycleSupervisor::new();
+        let reasoner = ReasonerManager::new(
+            format!("http://{addr}"),
+            lifecycle.spawner(),
+            lifecycle.register_connection("reasoner"),
+            test_scope(),
+        );
+        let (tx, mut rx) = mpsc::channel(16);
+        for i in 0..20 {
+            let tid = format!("task-{i}");
+            reasoner
+                .start("gen-1".into(), tid.clone(), "work".into(), tx.clone())
+                .await;
+            let event = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(event, InputEvent::ReasonerCompleted { .. }));
+            assert!(
+                !reasoner
+                    .active_tasks()
+                    .await
+                    .iter()
+                    .any(|active| active.task_id == tid),
+                "completed task {tid} must already be removed from active_tasks"
+            );
+        }
+
+        shutdown.cancel();
+        server.await.unwrap();
     }
 }

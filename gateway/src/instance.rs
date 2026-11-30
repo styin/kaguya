@@ -14,7 +14,15 @@ use kaguya_protocol::session_scope::SessionScope;
 
 const SCHEMA_VERSION: u32 = 1;
 const STAGING_PREFIX: &str = ".staging-";
-const INIT_LOCK_FILE: &str = ".init.lock";
+const STAGING_LOCK_SUFFIX: &str = ".lock";
+
+fn staging_lock_path(staging_dir: &Path) -> PathBuf {
+    let name = staging_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    staging_dir.with_file_name(format!("{name}{STAGING_LOCK_SUFFIX}"))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -245,8 +253,9 @@ fn fsync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Remove unlocked `.staging-*` directories left behind by interrupted `init-instance`
-/// or `fork-instance` runs. Must never be called by read-only diagnostic commands.
+/// Remove unlocked `.staging-*` directories (and orphan unlocked `.staging-*.lock`
+/// files) left behind by interrupted `init-instance` or `fork-instance` runs.
+/// Must never be called by read-only diagnostic commands.
 fn cleanup_stale_staging_dirs(instances_dir: &Path) -> Result<()> {
     if !instances_dir.try_exists()? {
         return Ok(());
@@ -254,19 +263,35 @@ fn cleanup_stale_staging_dirs(instances_dir: &Path) -> Result<()> {
     for entry in fs::read_dir(instances_dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        if !name.to_string_lossy().starts_with(STAGING_PREFIX) {
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with(STAGING_PREFIX) {
             continue;
         }
         let path = entry.path();
+        if let Some(stem) = name_str.strip_suffix(STAGING_LOCK_SUFFIX) {
+            if !path.is_file() || instances_dir.join(stem).try_exists()? {
+                continue;
+            }
+            let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
+                continue;
+            };
+            if file.try_lock().is_err() {
+                continue;
+            }
+            drop(file);
+            let _ = fs::remove_file(&path);
+            continue;
+        }
         if !path.is_dir() {
             continue;
         }
+        let lock_path = staging_lock_path(&path);
         let lock_file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(path.join(INIT_LOCK_FILE));
+            .open(&lock_path);
         let Ok(file) = lock_file else {
             continue;
         };
@@ -274,20 +299,23 @@ fn cleanup_stale_staging_dirs(instances_dir: &Path) -> Result<()> {
             // Another init/fork process actively owns this staging directory.
             continue;
         }
-        // Release the handle before removing the directory so Windows NTFS does not reject deletion.
-        drop(file);
+        // Hold the sibling lock while removing the staging directory so no concurrent
+        // publication can race with cleanup, then drop the handle and unlink the lock file.
         fs::remove_dir_all(&path).with_context(|| {
             format!(
                 "failed to clean up stale staging directory: {}",
                 path.display()
             )
         })?;
+        drop(file);
+        let _ = fs::remove_file(&lock_path);
     }
     Ok(())
 }
 
 struct StagingDir {
     path: PathBuf,
+    lock_path: PathBuf,
     lock: Option<File>,
     published: bool,
 }
@@ -295,9 +323,10 @@ struct StagingDir {
 impl Drop for StagingDir {
     fn drop(&mut self) {
         if !self.published {
-            self.lock.take();
             let _ = fs::remove_dir_all(&self.path);
         }
+        self.lock.take();
+        let _ = fs::remove_file(&self.lock_path);
     }
 }
 
@@ -331,15 +360,18 @@ fn verify_staged_directory(
             &staged_db,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
-        let _: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
+        let check: String = conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+        if check != "ok" {
+            bail!("staged instance RAG database failed integrity check: {check}");
+        }
     }
     Ok(())
 }
 
 /// Stage persona files, manifest, and optional SQLite snapshot in a sibling
-/// `.staging-<instance_id>-<nonce>` directory guarded by `.init.lock`, fsync
-/// every file, verify readback inside staging, then atomically publish via
-/// `fs::rename`. Failed writes never mint a replacement identity as recovery.
+/// `.staging-<instance_id>-<nonce>` directory guarded by a sibling
+/// `.staging-<instance_id>-<nonce>.lock` file held across atomic `fs::rename`.
+/// Failed writes never mint a replacement identity as recovery.
 fn create_instance(
     selection: &DeploymentSelection,
     identity: InstanceIdentity,
@@ -375,9 +407,7 @@ fn create_instance(
         identity.instance_id,
         Uuid::new_v4().simple()
     ));
-    fs::create_dir(&staging_path)
-        .context("staging directory already exists or cannot be created")?;
-    let lock_path = staging_path.join(INIT_LOCK_FILE);
+    let lock_path = staging_lock_path(&staging_path);
     let lock_file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -388,9 +418,12 @@ fn create_instance(
         .context("failed to acquire staging initialization lock")?;
     let mut staging = StagingDir {
         path: staging_path,
+        lock_path,
         lock: Some(lock_file),
         published: false,
     };
+    fs::create_dir(&staging.path)
+        .context("staging directory already exists or cannot be created")?;
 
     copy_file_durable(soul, &staging.path.join("SOUL.md"))?;
     copy_file_durable(persona, &staging.path.join("IDENTITY.md"))?;
@@ -417,15 +450,14 @@ fn create_instance(
 
     verify_staged_directory(&staging.path, &identity, expect_db)?;
 
-    // Drop the lock handle and remove `.init.lock` before atomic publication so it
-    // never lands in `<uuid>/` and Windows NTFS permits renaming the directory.
-    staging.lock.take();
-    fs::remove_file(&lock_path)?;
+    // Keep the sibling lock held across directory fsync and atomic rename so
+    // concurrent `cleanup_stale_staging_dirs` cannot delete the staging dir,
+    // while still permitting NTFS directory rename on Windows.
     fsync_dir(&staging.path)?;
-
     fs::rename(&staging.path, &final_dir).context("failed to publish staged instance directory")?;
     staging.published = true;
     fsync_dir(&instances_dir)?;
+    drop(staging);
 
     let verified = inspect(&manifest)?;
     if verified.0 != identity {
@@ -627,23 +659,30 @@ mod tests {
         let instances_dir = selection.portable_root.join("instances");
         fs::create_dir_all(&instances_dir).unwrap();
         let stale = instances_dir.join(format!("{STAGING_PREFIX}stale-1111"));
+        let stale_lock = staging_lock_path(&stale);
         fs::create_dir(&stale).unwrap();
-        fs::write(stale.join(INIT_LOCK_FILE), b"").unwrap();
+        fs::write(&stale_lock, b"").unwrap();
         fs::write(stale.join("partial.tmp"), b"interrupted").unwrap();
 
+        let orphan_lock = instances_dir.join(format!("{STAGING_PREFIX}orphan-9999{STAGING_LOCK_SUFFIX}"));
+        fs::write(&orphan_lock, b"").unwrap();
+
         let active = instances_dir.join(format!("{STAGING_PREFIX}active-2222"));
+        let active_lock_path = staging_lock_path(&active);
         fs::create_dir(&active).unwrap();
         let active_lock = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
-            .open(active.join(INIT_LOCK_FILE))
+            .open(&active_lock_path)
             .unwrap();
         active_lock.try_lock().unwrap();
 
         // Read-only precondition check must never touch staging directories.
         check_init(&selection, &config).unwrap();
         assert!(stale.exists());
+        assert!(stale_lock.exists());
+        assert!(orphan_lock.exists());
         assert!(active.exists());
 
         let (identity, manifest) = init_instance(&selection, &config).unwrap();
@@ -652,8 +691,19 @@ mod tests {
             !stale.exists(),
             "unlocked stale staging dir must be cleaned"
         );
+        assert!(
+            !stale_lock.exists(),
+            "unlocked stale staging lock must be cleaned"
+        );
+        assert!(
+            !orphan_lock.exists(),
+            "orphan unlocked staging lock must be cleaned"
+        );
         assert!(active.exists(), "locked staging dir must be preserved");
-        assert!(!instance_dir.join(INIT_LOCK_FILE).exists());
+        assert!(
+            active_lock_path.exists(),
+            "locked staging sibling lock must be preserved"
+        );
         assert!(!instance_dir.join("kaguya.db").exists());
 
         // Fork must likewise clean any unlocked stale staging dir while preserving locked ones.
@@ -662,21 +712,61 @@ mod tests {
             Some(&format!("instances/{}/instance.toml", identity.instance_id)),
         );
         let stale_fork = instances_dir.join(format!("{STAGING_PREFIX}fork-stale-3333"));
+        let stale_fork_lock = staging_lock_path(&stale_fork);
         fs::create_dir(&stale_fork).unwrap();
-        fs::write(stale_fork.join(INIT_LOCK_FILE), b"").unwrap();
+        fs::write(&stale_fork_lock, b"").unwrap();
         assert!(inspect(selected.require_manifest().unwrap()).is_ok());
         assert!(stale_fork.exists());
 
-        let (_, forked_manifest) = fork_instance(&selected).unwrap();
+        let (_, _forked_manifest) = fork_instance(&selected).unwrap();
         assert!(!stale_fork.exists());
+        assert!(!stale_fork_lock.exists());
         assert!(active.exists());
-        assert!(!forked_manifest
-            .parent()
-            .unwrap()
-            .join(INIT_LOCK_FILE)
-            .exists());
 
         drop(active_lock);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn verify_staged_directory_rejects_corrupted_btree_page() {
+        let root = std::env::temp_dir().join(format!("kaguya-corrupt-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let identity = InstanceIdentity::new();
+        fs::write(root.join("instance.toml"), toml::to_string(&identity).unwrap()).unwrap();
+        fs::write(root.join("SOUL.md"), "soul").unwrap();
+        fs::write(root.join("IDENTITY.md"), "identity").unwrap();
+        let db_path = root.join("kaguya.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+                 CREATE INDEX idx_items_body ON items(body);",
+            )
+            .unwrap();
+            for i in 0..200 {
+                conn.execute(
+                    "INSERT INTO items (body) VALUES (?1)",
+                    [format!("payload-{i:04}-{}", "x".repeat(120))],
+                )
+                .unwrap();
+            }
+        }
+        verify_staged_directory(&root, &identity, true).unwrap();
+
+        // Corrupt a B-tree page well past the 100-byte header on page 1.
+        let mut bytes = fs::read(&db_path).unwrap();
+        assert!(bytes.len() >= 4096 * 4);
+        for b in &mut bytes[4096 * 2..4096 * 2 + 256] {
+            *b = 0xFF;
+        }
+        fs::write(&db_path, &bytes).unwrap();
+
+        let err = verify_staged_directory(&root, &identity, true).unwrap_err();
+        assert!(
+            err.to_string().contains("integrity check"),
+            "unexpected error: {err}"
+        );
+
         fs::remove_dir_all(root).unwrap();
     }
 

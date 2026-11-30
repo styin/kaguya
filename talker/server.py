@@ -194,11 +194,10 @@ class TalkerServiceServicer(kaguya_pb2_grpc.TalkerServiceServicer):
             active.input_task = input_task
             self._active_converse = active
 
-        await context.send_initial_metadata(())
-
         sent_complete = False
         last_seq = 0
         try:
+            await context.send_initial_metadata(())
             while True:
                 item = await output_queue.get()
                 if item is None:

@@ -503,7 +503,7 @@ impl EventStore {
         request_id: &str,
         tool_name: &str,
         content: &str,
-    ) -> Result<RecordedEvent> {
+    ) -> Result<Option<RecordedEvent>> {
         let res_id = ids::tool_result_id();
         let now = now_ms();
         let payload = serde_json::to_string(&ToolResultPayload {
@@ -513,7 +513,7 @@ impl EventStore {
         let conn = self.db.connection();
         let mut guard = conn.lock().await;
         let tx = guard.transaction()?;
-        tx.execute(
+        let updated = tx.execute(
             "UPDATE event_records
              SET outcome = ?1, completed_at_ms = ?2
              WHERE id = ?3 AND session_id = ?4 AND outcome IS NULL",
@@ -524,6 +524,9 @@ impl EventStore {
                 self.session_id
             ],
         )?;
+        if updated == 0 {
+            return Ok(None);
+        }
         tx.execute(
             "INSERT INTO event_records (
                 id, session_id, kind, parent_id, client_msg_id, content,
@@ -541,7 +544,7 @@ impl EventStore {
         )?;
         let seq = tx.last_insert_rowid() as u64;
         tx.commit()?;
-        Ok(RecordedEvent { seq, id: res_id })
+        Ok(Some(RecordedEvent { seq, id: res_id }))
     }
 
     pub async fn record_task_started(
@@ -595,13 +598,13 @@ impl EventStore {
         &self,
         task_id: &str,
         summary: &str,
-    ) -> Result<RecordedEvent> {
+    ) -> Result<Option<RecordedEvent>> {
         let event_id = ids::reasoner_event_id();
         let now = now_ms();
         let conn = self.db.connection();
         let mut guard = conn.lock().await;
         let tx = guard.transaction()?;
-        tx.execute(
+        let updated = tx.execute(
             "UPDATE event_records
              SET outcome = ?1, completed_at_ms = ?2
              WHERE id = ?3 AND session_id = ?4 AND outcome IS NULL",
@@ -612,6 +615,9 @@ impl EventStore {
                 self.session_id
             ],
         )?;
+        if updated == 0 {
+            return Ok(None);
+        }
         tx.execute(
             "INSERT INTO event_records (
                 id, session_id, kind, parent_id, client_msg_id, content,
@@ -628,7 +634,7 @@ impl EventStore {
         )?;
         let seq = tx.last_insert_rowid() as u64;
         tx.commit()?;
-        Ok(RecordedEvent { seq, id: event_id })
+        Ok(Some(RecordedEvent { seq, id: event_id }))
     }
 
     pub async fn record_reasoner_failed(
@@ -636,19 +642,22 @@ impl EventStore {
         task_id: &str,
         code: i32,
         message: &str,
-    ) -> Result<RecordedEvent> {
+    ) -> Result<Option<RecordedEvent>> {
         let event_id = ids::reasoner_event_id();
         let now = now_ms();
         let payload = serde_json::to_string(&ReasonerFailurePayload { code })?;
         let conn = self.db.connection();
         let mut guard = conn.lock().await;
         let tx = guard.transaction()?;
-        tx.execute(
+        let updated = tx.execute(
             "UPDATE event_records
              SET outcome = ?1, completed_at_ms = ?2
              WHERE id = ?3 AND session_id = ?4 AND outcome IS NULL",
             params![EventOutcome::Failed.as_str(), now, task_id, self.session_id],
         )?;
+        if updated == 0 {
+            return Ok(None);
+        }
         tx.execute(
             "INSERT INTO event_records (
                 id, session_id, kind, parent_id, client_msg_id, content,
@@ -666,7 +675,7 @@ impl EventStore {
         )?;
         let seq = tx.last_insert_rowid() as u64;
         tx.commit()?;
-        Ok(RecordedEvent { seq, id: event_id })
+        Ok(Some(RecordedEvent { seq, id: event_id }))
     }
 
     pub async fn interrupt_active_tasks(&self) -> Result<usize> {
@@ -1450,5 +1459,52 @@ mod tests {
             .unwrap()
             .entries
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn late_tool_and_reasoner_results_are_ignored_after_interrupt_active_tasks() {
+        let db = KaguyaDb::open_in_memory().unwrap();
+        let store = EventStore::new(db.clone(), "sess-1".into(), 10);
+
+        let u1 = store
+            .record_user_input("run tools", UserInputChannel::Typed, None, None, None)
+            .await
+            .unwrap();
+        let g1 = store.begin_generation(&[u1.id], &[]).await.unwrap();
+        let (req, _) = store
+            .record_tool_request(&g1.id, "read_file", "{}", None)
+            .await
+            .unwrap();
+        let t1 = store.record_task_started(&g1.id, "task 1").await.unwrap();
+        let t2 = store.record_task_started(&g1.id, "task 2").await.unwrap();
+
+        assert_eq!(store.interrupt_active_tasks().await.unwrap(), 3);
+
+        assert!(store
+            .record_tool_result(&req.id, "read_file", "{}")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .record_reasoner_completed(&t1.id, "done")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .record_reasoner_failed(&t2.id, -1, "err")
+            .await
+            .unwrap()
+            .is_none());
+
+        let conn = db.connection();
+        let guard = conn.lock().await;
+        let child_rows: i64 = guard
+            .query_row(
+                "SELECT COUNT(*) FROM event_records WHERE kind IN ('tool_result', 'reasoner_result', 'reasoner_failure')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(child_rows, 0);
     }
 }

@@ -410,3 +410,38 @@ async def test_converse_after_close_rejects_unavailable(binding, session_ref):
             assert speaker.reset_calls == 0
     finally:
         await server.stop(grace=0.5)
+
+
+@pytest.mark.asyncio
+async def test_converse_cancel_during_send_initial_metadata_cleans_up_state(
+    binding, session_ref
+):
+    speaker = _RecordingSpeaker()
+    servicer = TalkerServiceServicer(TalkerConfig(), speaker, binding)  # type: ignore[arg-type]
+
+    async def slow_completion(prompt, cancel):
+        yield "should not leak after cancel. "
+        await cancel.wait()
+
+    servicer._llm.stream_completion = slow_completion  # type: ignore[method-assign]
+
+    class _CancelOnMetadataContext:
+        async def send_initial_metadata(self, metadata) -> None:
+            await asyncio.sleep(0)
+            raise asyncio.CancelledError("cancelled during send_initial_metadata")
+
+        async def abort(self, code, details) -> None:
+            raise AssertionError(f"unexpected abort({code}, {details})")
+
+    async def req_iter():
+        yield _start_msg(session_ref, "gen-cancel-meta")
+        await asyncio.sleep(5)
+
+    try:
+        gen = servicer.Converse(req_iter(), _CancelOnMetadataContext())  # type: ignore[arg-type]
+        outputs = [out async for out in gen]
+        assert outputs == []
+        assert servicer._active_converse is None
+        assert speaker.stop_calls == 1
+    finally:
+        await servicer.close()

@@ -1485,3 +1485,70 @@ mod ws_replay {
         server_task.abort();
     }
 }
+
+#[tokio::test]
+async fn stop_blocks_late_tool_and_reasoner_results_from_restarting_talker() {
+    let harness = PipelineHarness::start(Some(StubMode::Normal { reply: "reply" })).await;
+    let u = harness
+        .event_store
+        .record_user_input("do work", UserInputChannel::Typed, None, None, None)
+        .await
+        .unwrap();
+    let g = harness
+        .event_store
+        .begin_generation(&[u.id], &[])
+        .await
+        .unwrap();
+    let (req, _) = harness
+        .event_store
+        .record_tool_request(&g.id, "read_file", "{}", None)
+        .await
+        .unwrap();
+    let task = harness
+        .event_store
+        .record_task_started(&g.id, "deep task")
+        .await
+        .unwrap();
+
+    harness.control_tx.send(ControlSignal::Stop).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    harness
+        .p3_tx
+        .send(InputEvent::ToolResult {
+            request_id: req.id,
+            tool_name: "read_file".into(),
+            content: "{}".into(),
+        })
+        .await
+        .unwrap();
+    harness
+        .p3_tx
+        .send(InputEvent::ReasonerCompleted {
+            task_id: task.id,
+            summary: "late summary".into(),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    assert_eq!(
+        harness.converse_calls.load(Ordering::SeqCst),
+        0,
+        "late P3 results after P0 STOP must not restart Talker"
+    );
+    let conn = harness.db.connection();
+    let guard = conn.lock().await;
+    let child_rows: i64 = guard
+        .query_row(
+            "SELECT COUNT(*) FROM event_records WHERE kind IN ('tool_result', 'reasoner_result')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(child_rows, 0);
+    drop(guard);
+    drop(conn);
+
+    harness.shutdown().await;
+}

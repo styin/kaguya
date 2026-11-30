@@ -137,6 +137,7 @@ pub async fn run(
                         }
                         session.cancel_active_gen();
                         session.cancel_active_silence();
+                        tools.cancel_all();
                         reasoner.cancel_all().await;
                         if let Some(fin) = finalized {
                             pipeline.output.send_response_complete(
@@ -162,6 +163,7 @@ pub async fn run(
                         }
                         session.cancel_active_gen();
                         session.cancel_active_silence();
+                        tools.cancel_all();
                         reasoner.cancel_all().await;
                         lifecycle.shutdown(ShutdownReason::ControlShutdown).await;
                         break;
@@ -274,7 +276,8 @@ pub async fn run(
                         {
                             Ok(Some(seq)) => seq,
                             Ok(None) => {
-                                warn!(%generation_id, "generation already finalized before ResponseComplete; skipping duplicate completion");
+                                warn!(%generation_id, "generation already finalized before ResponseComplete; clearing stale active generation");
+                                session.cancel_active_gen();
                                 continue;
                             }
                             Err(error) => {
@@ -491,7 +494,11 @@ pub async fn run(
                             .record_tool_result(&request_id, &tool_name, &content)
                             .await
                         {
-                            Ok(rec) => rec,
+                            Ok(Some(rec)) => rec,
+                            Ok(None) => {
+                                debug!(%request_id, tool = %tool_name, "ignoring late tool_result for already finalized tool_request");
+                                continue;
+                            }
                             Err(error) => {
                                 error!(%request_id, %error, "failed to persist tool_result; rejecting in degraded mode");
                                 continue;
@@ -530,10 +537,10 @@ pub async fn run(
                         )
                     }
                     InputEvent::ReasonerStep { task_id, description } => {
-                        let should_narrate = narration.should_narrate(&description);
-                        if !should_narrate || session.is_generating() {
+                        if session.is_generating() || !narration.should_narrate(&description) {
                             continue;
                         }
+                        let should_narrate = true;
                         let step_rec = match event_store
                             .record_reasoner_step(&task_id, &description)
                             .await
@@ -585,7 +592,11 @@ pub async fn run(
                             .record_reasoner_completed(&task_id, &summary)
                             .await
                         {
-                            Ok(rec) => rec,
+                            Ok(Some(rec)) => rec,
+                            Ok(None) => {
+                                debug!(%task_id, "ignoring late reasoner_result for already finalized task");
+                                continue;
+                            }
                             Err(error) => {
                                 error!(%task_id, %error, "failed to persist reasoner_result");
                                 continue;
@@ -629,7 +640,11 @@ pub async fn run(
                             .record_reasoner_failed(&task_id, code, &message)
                             .await
                         {
-                            Ok(rec) => rec,
+                            Ok(Some(rec)) => rec,
+                            Ok(None) => {
+                                debug!(%task_id, "ignoring late reasoner_failure for already finalized task");
+                                continue;
+                            }
                             Err(error) => {
                                 error!(%task_id, %error, "failed to persist reasoner_failure");
                                 continue;
