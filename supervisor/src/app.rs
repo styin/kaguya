@@ -49,7 +49,6 @@ pub struct SupervisorApp {
     inner: std::sync::Arc<Mutex<SupervisorInner>>,
     logs: LogStore,
     log_tx: mpsc::UnboundedSender<ManagedProcessLogLine>,
-    http: reqwest::Client,
     sandbox: SandboxProvider,
     telemetry: TelemetryHub,
 }
@@ -62,6 +61,8 @@ struct SupervisorInner {
 
 struct RuntimeProcessState {
     spec: ProcessSpec,
+    gateway_status_http: Option<reqwest::Client>,
+    health_http: Option<reqwest::Client>,
     process: Option<ManagedProcess>,
     started_at: Option<Instant>,
     manual_stopped: bool,
@@ -170,10 +171,23 @@ impl SupervisorApp {
             .processes
             .iter()
             .map(|(id, spec)| {
+                let gateway_status_endpoint = (id == "gateway")
+                    .then(|| {
+                        spec.endpoints
+                            .get("websocket")
+                            .or_else(|| spec.endpoints.get("http"))
+                    })
+                    .flatten();
                 (
                     id.clone(),
                     RuntimeProcessState {
                         spec: spec.clone(),
+                        gateway_status_http: gateway_status_endpoint
+                            .map(|endpoint| crate::net::client_for_endpoint(endpoint)),
+                        health_http: spec
+                            .health_url
+                            .as_deref()
+                            .map(crate::net::client_for_endpoint),
                         process: None,
                         started_at: None,
                         manual_stopped: false,
@@ -206,7 +220,6 @@ impl SupervisorApp {
             })),
             logs,
             log_tx,
-            http: reqwest::Client::new(),
             sandbox,
             telemetry,
         }
@@ -597,23 +610,19 @@ impl SupervisorApp {
     }
 
     async fn fetch_gateway_status(&self) -> Option<GatewayStatus> {
-        let endpoint = {
+        let (endpoint, http) = {
             let inner = self.inner.lock().await;
-            inner
-                .processes
-                .get("gateway")
-                .and_then(|state| {
-                    state
-                        .spec
-                        .endpoints
-                        .get("websocket")
-                        .or_else(|| state.spec.endpoints.get("http"))
-                })
-                .cloned()
-        }?;
+            let state = inner.processes.get("gateway")?;
+            let endpoint = state
+                .spec
+                .endpoints
+                .get("websocket")
+                .or_else(|| state.spec.endpoints.get("http"))?;
+            (endpoint.clone(), state.gateway_status_http.clone()?)
+        };
 
         let url = format!("{}/capabilities/status", endpoint.trim_end_matches('/'));
-        let response = self.http.get(url).send().await.ok()?;
+        let response = http.get(url).send().await.ok()?;
         if !response.status().is_success() {
             return None;
         }
@@ -636,6 +645,7 @@ impl SupervisorApp {
                         statuses.insert(name.clone(), status);
                     }
                     let url = state.spec.health_url.clone()?;
+                    let http = state.health_http.clone()?;
                     let due = state
                         .last_health_check
                         .map(|last| now.duration_since(last) >= state.spec.poll_interval())
@@ -644,16 +654,15 @@ impl SupervisorApp {
                         return None;
                     }
                     state.last_health_check = Some(now);
-                    Some((name.clone(), url))
+                    Some((name.clone(), url, http))
                 })
                 .collect::<Vec<_>>()
         };
 
         let mut updates = BTreeMap::new();
-        for (name, url) in checks {
+        for (name, url, http) in checks {
             let status =
-                match tokio::time::timeout(Duration::from_secs(3), self.http.get(url).send()).await
-                {
+                match tokio::time::timeout(Duration::from_secs(3), http.get(url).send()).await {
                     Ok(Ok(response)) if response.status().is_success() => ProcessStatus::Running,
                     Ok(Ok(_)) => ProcessStatus::Errored,
                     _ => ProcessStatus::Stopped,
@@ -872,6 +881,16 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
         Arc,
     };
+    use std::{
+        io::{Read, Write as _},
+        net::TcpListener,
+        process::Command,
+        thread,
+        time::Instant,
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    const PROXY_CHILD_MODE: &str = "KAGUYA_SUPERVISOR_PROXY_TEST_CHILD";
 
     fn test_spec(command: String, restart: RestartPolicy) -> ProcessSpec {
         ProcessSpec {
@@ -914,6 +933,127 @@ mod tests {
             },
             base_dir: ".".into(),
         })
+    }
+
+    #[tokio::test]
+    async fn external_health_probes_bypass_loopback_proxies_only() {
+        if std::env::var_os(PROXY_CHILD_MODE).is_some() {
+            let local_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let local_addr = local_listener.local_addr().unwrap();
+            let (local_tx, mut local_rx) = tokio::sync::oneshot::channel();
+            let local_task = tokio::spawn(serve_one_http_request(local_listener, local_tx));
+
+            let mut local = test_spec("exit 0".into(), RestartPolicy::Never);
+            local.launch = LaunchMode::External;
+            local.health_url = Some(format!("http://{local_addr}/local"));
+            let mut remote = local.clone();
+            remote.health_url = Some("http://remote.invalid:1234/remote".into());
+            let app = test_app_with_processes(BTreeMap::from([
+                ("local".into(), local),
+                ("remote".into(), remote),
+            ]));
+
+            let status = tokio::time::timeout(Duration::from_secs(5), app.external_health())
+                .await
+                .expect("health probes should finish");
+            let local_request = local_rx.try_recv().ok();
+            assert_eq!(
+                status.get("local"),
+                Some(&ProcessStatus::Running),
+                "local request: {local_request:?}"
+            );
+            assert_eq!(status.get("remote"), Some(&ProcessStatus::Running),);
+            assert_eq!(
+                local_request.as_deref().unwrap(),
+                "GET /local HTTP/1.1",
+                "loopback health probe should connect directly"
+            );
+            local_task.await.unwrap();
+            return;
+        }
+
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let (proxy_tx, proxy_rx) = std::sync::mpsc::channel();
+        let proxy_server = thread::spawn(move || serve_one_proxy_request(proxy, proxy_tx));
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::tests::external_health_probes_bypass_loopback_proxies_only",
+                "--nocapture",
+            ])
+            .env(PROXY_CHILD_MODE, "1")
+            .env("HTTP_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env("all_proxy", &proxy_url)
+            .env("NO_PROXY", "")
+            .env("no_proxy", "")
+            .output()
+            .unwrap();
+        let proxied_request = proxy_rx.recv_timeout(Duration::from_secs(1));
+        let proxy_result = proxy_server.join();
+        assert!(
+            output.status.success(),
+            "child test failed\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        proxy_result.expect("proxy server should complete");
+        assert_eq!(
+            proxied_request.unwrap(),
+            "GET http://remote.invalid:1234/remote HTTP/1.1",
+            "remote health probe should use the proxy"
+        );
+    }
+
+    async fn serve_one_http_request(
+        listener: tokio::net::TcpListener,
+        request_tx: tokio::sync::oneshot::Sender<String>,
+    ) {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = tokio::io::BufReader::new(stream);
+        let mut request = String::new();
+        reader.read_line(&mut request).await.unwrap();
+        request_tx.send(request.trim_end().to_string()).unwrap();
+        reader
+            .into_inner()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+    }
+
+    fn serve_one_proxy_request(listener: TcpListener, request_tx: std::sync::mpsc::Sender<String>) {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let (mut stream, _) = loop {
+            match listener.accept() {
+                Ok(connection) => break connection,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for proxy request"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("failed to accept proxy request: {error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = [0; 4096];
+        let length = stream.read(&mut request).unwrap();
+        let line = String::from_utf8_lossy(&request[..length])
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        request_tx.send(line).unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .unwrap();
     }
 
     #[tokio::test]

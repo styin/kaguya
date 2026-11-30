@@ -24,6 +24,7 @@ pub mod capabilities;
 pub mod config;
 pub mod error;
 pub mod lifecycle;
+pub mod net;
 pub mod rag;
 pub mod sandbox;
 pub mod telemetry;

@@ -31,6 +31,12 @@ async def _start_server(servicer_factory) -> tuple[grpc.aio.Server, int]:
     return server, port
 
 
+def _loopback_channel(port: int) -> grpc.aio.Channel:
+    return grpc.aio.insecure_channel(
+        f"127.0.0.1:{port}", options=[("grpc.enable_http_proxy", 0)]
+    )
+
+
 @pytest.mark.asyncio
 async def test_listener_stream_handshake_completes_without_messages():
     """Stream() must respond with initial metadata before any ASR event.
@@ -49,7 +55,7 @@ async def test_listener_stream_handshake_completes_without_messages():
 
     server, port = await _start_server(register)
     try:
-        async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
+        async with _loopback_channel(port) as channel:
             stub = kaguya_pb2_grpc.ListenerServiceStub(channel)
 
             # Empty client stream — never sends any input messages.
@@ -88,7 +94,7 @@ async def test_talker_converse_handshake_completes_without_messages():
 
     server, port = await _start_server(register)
     try:
-        async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
+        async with _loopback_channel(port) as channel:
             stub = kaguya_pb2_grpc.TalkerServiceStub(channel)
 
             async def empty_inputs():
@@ -134,8 +140,8 @@ async def test_second_stream_terminates_first():
     server, port = await _start_server(register)
     try:
         async with (
-            grpc.aio.insecure_channel(f"127.0.0.1:{port}") as ch_a,
-            grpc.aio.insecure_channel(f"127.0.0.1:{port}") as ch_b,
+            _loopback_channel(port) as ch_a,
+            _loopback_channel(port) as ch_b,
         ):
             stub_a = kaguya_pb2_grpc.ListenerServiceStub(ch_a)
             stub_b = kaguya_pb2_grpc.ListenerServiceStub(ch_b)
@@ -206,8 +212,8 @@ async def test_replaced_stream_event_goes_to_live_client_only():
     server, port = await _start_server(register)
     try:
         async with (
-            grpc.aio.insecure_channel(f"127.0.0.1:{port}") as ch_a,
-            grpc.aio.insecure_channel(f"127.0.0.1:{port}") as ch_b,
+            _loopback_channel(port) as ch_a,
+            _loopback_channel(port) as ch_b,
         ):
             stub_a = kaguya_pb2_grpc.ListenerServiceStub(ch_a)
             stub_b = kaguya_pb2_grpc.ListenerServiceStub(ch_b)

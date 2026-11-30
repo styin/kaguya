@@ -299,8 +299,8 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, router(test_app())).await.unwrap();
         });
-        let client = reqwest::Client::new();
         let base = format!("http://{addr}");
+        let client = crate::net::client_for_endpoint(&base);
 
         let status: serde_json::Value = client
             .get(format!("{base}/api/sandbox/status"))
@@ -368,7 +368,7 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, router(app)).await.unwrap();
         });
-        let client = reqwest::Client::new();
+        let client = crate::net::client_for_endpoint(&format!("http://{addr}"));
 
         let logs: serde_json::Value = client
             .get(format!("http://{addr}/api/logs"))
@@ -396,8 +396,8 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, router(test_app())).await.unwrap();
         });
-        let client = reqwest::Client::new();
         let base = format!("http://{addr}");
+        let client = crate::net::client_for_endpoint(&base);
 
         let event: serde_json::Value = client
             .post(format!("{base}/api/telemetry/events"))

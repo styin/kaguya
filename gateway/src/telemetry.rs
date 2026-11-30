@@ -18,10 +18,12 @@ struct TelemetryPayload {
 
 impl TelemetryClient {
     pub fn new(base_url: impl Into<String>, source: impl Into<String>) -> Self {
+        let base_url = base_url.into().trim_end_matches('/').to_string();
+        let http = crate::net::client_for_endpoint(&base_url);
         Self {
-            base_url: base_url.into().trim_end_matches('/').to_string(),
+            base_url,
             source: source.into(),
-            http: reqwest::Client::new(),
+            http,
         }
     }
 

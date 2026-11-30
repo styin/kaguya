@@ -250,11 +250,12 @@ struct StartedManagedProcess {
 fn spawn_managed_child(spec: &ManagedProcessSpec) -> anyhow::Result<StartedManagedProcess> {
     let command = spec.command_for_platform();
     let mut child_command = shell_command(command);
+    let child_env = managed_child_env(&spec.env);
     if let Some(cwd) = &spec.cwd {
         child_command.current_dir(cwd);
     }
     child_command
-        .envs(&spec.env)
+        .envs(&child_env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -290,6 +291,63 @@ fn spawn_managed_child(spec: &ManagedProcessSpec) -> anyhow::Result<StartedManag
         pid,
         log_tasks,
     })
+}
+
+fn managed_child_env(spec_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let inherited_no_proxy = std::env::vars_os().filter_map(|(key, value)| {
+        key.to_string_lossy()
+            .eq_ignore_ascii_case("NO_PROXY")
+            .then(|| value.into_string().ok())
+            .flatten()
+    });
+    child_env_with_loopback_bypass(spec_env, inherited_no_proxy)
+}
+
+fn child_env_with_loopback_bypass(
+    spec_env: &BTreeMap<String, String>,
+    inherited_no_proxy: impl IntoIterator<Item = String>,
+) -> BTreeMap<String, String> {
+    let mut values = inherited_no_proxy.into_iter().collect::<Vec<_>>();
+    values.extend(
+        spec_env
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("NO_PROXY"))
+            .map(|(_, value)| value.clone()),
+    );
+    let no_proxy = merge_no_proxy_values(values);
+
+    let mut child_env = spec_env.clone();
+    child_env.retain(|key, _| !key.eq_ignore_ascii_case("NO_PROXY"));
+    child_env.insert("NO_PROXY".into(), no_proxy.clone());
+    child_env.insert("no_proxy".into(), no_proxy);
+    child_env
+}
+
+fn merge_no_proxy_values(values: impl IntoIterator<Item = String>) -> String {
+    let mut entries = Vec::<String>::new();
+    for value in values {
+        for entry in value
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+        {
+            if !entries
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(entry))
+            {
+                entries.push(entry.to_string());
+            }
+        }
+    }
+    for host in ["127.0.0.1", "localhost", "::1"] {
+        if !entries
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(host))
+        {
+            entries.push(host.to_string());
+        }
+    }
+    entries.join(",")
 }
 
 pub async fn stop_managed_process(mut process: ManagedProcess, shutdown_grace: Duration) {
@@ -505,6 +563,52 @@ async fn wait_for_process_exit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_child_proxy_bypass_merges_inherited_and_configured_values() {
+        let spec_env = BTreeMap::from([
+            (
+                "HTTP_PROXY".to_string(),
+                "http://proxy.example:8080".to_string(),
+            ),
+            (
+                "no_proxy".to_string(),
+                "configured.local,LOCALHOST".to_string(),
+            ),
+        ]);
+        let env =
+            child_env_with_loopback_bypass(&spec_env, ["inherited.local,127.0.0.1".to_string()]);
+        let upper = env.get("NO_PROXY").unwrap();
+        let lower = env.get("no_proxy").unwrap();
+        assert_eq!(upper, lower);
+
+        let entries = upper.split(',').collect::<Vec<_>>();
+        for entry in [
+            "inherited.local",
+            "127.0.0.1",
+            "configured.local",
+            "localhost",
+            "::1",
+        ] {
+            assert!(
+                entries
+                    .iter()
+                    .any(|actual| actual.eq_ignore_ascii_case(entry)),
+                "missing {entry} from {upper}"
+            );
+        }
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| entry.eq_ignore_ascii_case("localhost"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            env.get("HTTP_PROXY").map(String::as_str),
+            Some("http://proxy.example:8080")
+        );
+    }
 
     #[tokio::test]
     async fn stop_managed_process_stops_child() {
