@@ -8,8 +8,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::config::GatewayConfig;
-use crate::deployment::{toml_error, validate_manifest_location, DeploymentSelection};
+use crate::config::{toml_error, InitTemplatesConfig};
 use kaguya_protocol::session_scope::SessionScope;
 
 const SCHEMA_VERSION: u32 = 1;
@@ -72,6 +71,20 @@ impl InstanceIdentity {
     }
 }
 
+pub fn validate_manifest_location(manifest: &Path, instance_id: &str) -> Result<PathBuf> {
+    let parent = manifest
+        .parent()
+        .context("instance manifest has no parent")?;
+    if manifest.file_name() != Some(std::ffi::OsStr::new("instance.toml"))
+        || parent.file_name() != Some(std::ffi::OsStr::new(instance_id))
+    {
+        bail!(
+            "instance manifest must be named instance.toml inside its declared InstanceId directory"
+        );
+    }
+    Ok(parent.to_path_buf())
+}
+
 impl InstancePaths {
     fn from_manifest(manifest: &Path, identity: &InstanceIdentity) -> Result<Self> {
         let root = validate_manifest_location(manifest, &identity.instance_id)?;
@@ -117,13 +130,13 @@ pub fn inspect(manifest: &Path) -> Result<(InstanceIdentity, InstancePaths)> {
 }
 
 /// Check `init-instance` preconditions without creating anything.
-pub fn check_init(selection: &DeploymentSelection, config: &GatewayConfig) -> Result<()> {
-    if selection.manifest.is_some() {
-        bail!("deployment already selects an instance; initialize from an unselected deployment, or use fork-instance");
+pub fn check_init(data_root: &Path, templates: &InitTemplatesConfig) -> Result<()> {
+    if data_root.try_exists()? && !data_root.is_dir() {
+        bail!("data root exists but is not a directory");
     }
-    readable_file(&config.files.soul_path, "initial persona SOUL.md source")?;
+    readable_file(&templates.soul_path, "initial persona SOUL.md source")?;
     readable_file(
-        &config.files.identity_path,
+        &templates.identity_path,
         "initial persona IDENTITY.md source",
     )?;
     Ok(())
@@ -172,8 +185,11 @@ fn acquire_locks(identity: InstanceIdentity, paths: InstancePaths) -> Result<Ins
     })
 }
 
-pub fn load_required(selection: &DeploymentSelection) -> Result<InstanceLease> {
-    let (identity, paths) = inspect(selection.require_manifest()?)?;
+pub fn load_required(manifest: &Path, expected_scope: SessionScope) -> Result<InstanceLease> {
+    let (identity, paths) = inspect(manifest)?;
+    if identity.scope()? != expected_scope {
+        bail!("instance manifest scope does not match startup configuration");
+    }
     acquire_locks(identity, paths)
 }
 
@@ -373,7 +389,7 @@ fn verify_staged_directory(
 /// `.staging-<instance_id>-<nonce>.lock` file held across atomic `fs::rename`.
 /// Failed writes never mint a replacement identity as recovery.
 fn create_instance(
-    selection: &DeploymentSelection,
+    data_root: &Path,
     identity: InstanceIdentity,
     soul: &Path,
     persona: &Path,
@@ -388,7 +404,7 @@ fn create_instance(
         }
         _ => false,
     };
-    let instances_dir = selection.portable_root.join("instances");
+    let instances_dir = data_root.join("instances");
     let final_dir = instances_dir.join(&identity.instance_id);
     let manifest = final_dir.join("instance.toml");
     let _paths = InstancePaths::from_manifest(&manifest, &identity)?;
@@ -467,24 +483,31 @@ fn create_instance(
 }
 
 pub fn init_instance(
-    selection: &DeploymentSelection,
-    config: &GatewayConfig,
+    data_root: &Path,
+    templates: &InitTemplatesConfig,
 ) -> Result<(InstanceIdentity, PathBuf)> {
-    check_init(selection, config)?;
+    check_init(data_root, templates)?;
     create_instance(
-        selection,
+        data_root,
         InstanceIdentity::new(),
-        &config.files.soul_path,
-        &config.files.identity_path,
+        &templates.soul_path,
+        &templates.identity_path,
         None,
     )
 }
 
 /// Copy the selected instance's data under new instance/session IDs.
-pub fn fork_instance(selection: &DeploymentSelection) -> Result<(InstanceIdentity, PathBuf)> {
-    let source = load_required(selection)?;
+pub fn fork_instance(
+    data_root: &Path,
+    source_manifest: &Path,
+) -> Result<(InstanceIdentity, PathBuf)> {
+    if data_root.try_exists()? && !data_root.is_dir() {
+        bail!("data_root must be a directory");
+    }
+    let (identity, paths) = inspect(source_manifest)?;
+    let source = acquire_locks(identity, paths)?;
     create_instance(
-        selection,
+        data_root,
         InstanceIdentity::new(),
         &source.paths.soul,
         &source.paths.persona_identity,
@@ -498,15 +521,7 @@ pub fn fork_instance(selection: &DeploymentSelection) -> Result<(InstanceIdentit
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn deployment(root: &Path, manifest_reference: Option<&str>) -> DeploymentSelection {
-        let manifest = manifest_reference
-            .map(|value| format!("[instance]\nmanifest='{value}'\n"))
-            .unwrap_or_default();
-        let content = format!("gateway_settings='gateway.toml'\n[paths]\nmode='portable'\nportable_root='data'\n{manifest}");
-        fs::write(root.join("runtime.toml"), content).unwrap();
-        DeploymentSelection::load(root.join("runtime.toml"), None).unwrap()
-    }
+    use crate::config::GatewayConfig;
 
     #[test]
     fn invalid_instance_identifiers_are_rejected() {
@@ -525,17 +540,16 @@ mod tests {
     fn local_manifest_init_fork_and_locks_preserve_data() {
         let root = std::env::temp_dir().join(format!("kaguya instance {} spaces", Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
-        fs::write(root.join("gateway.toml"), "# component fixture").unwrap();
+        let data_root = root.join("data");
         fs::write(root.join("soul.md"), "original soul").unwrap();
         fs::write(root.join("persona.md"), "original persona identity").unwrap();
         let mut config = GatewayConfig::default();
-        config.files.soul_path = root.join("soul.md");
-        config.files.identity_path = root.join("persona.md");
-        let selection = deployment(&root, None);
-        check_init(&selection, &config).unwrap();
-        assert!(load_required(&selection).is_err());
-        assert!(!selection.portable_root.exists());
-        let (identity, manifest) = init_instance(&selection, &config).unwrap();
+        config.init_templates.soul_path = root.join("soul.md");
+        config.init_templates.identity_path = root.join("persona.md");
+        check_init(&data_root, &config.init_templates).unwrap();
+        assert!(!data_root.exists());
+        let (identity, manifest) = init_instance(&data_root, &config.init_templates).unwrap();
+        let expected_scope = identity.scope().unwrap();
         let (loaded, paths) = inspect(&manifest).unwrap();
         assert_eq!(loaded, identity);
         assert!(
@@ -556,42 +570,32 @@ mod tests {
             .unwrap()
             .join(format!("{}.lock", identity.instance_id))
             .exists());
-        let selected = deployment(
-            &root,
-            Some(&format!("instances/{}/instance.toml", identity.instance_id)),
-        );
-        let lease = load_required(&selected).unwrap();
+        let wrong_scope =
+            SessionScope::parse(&Uuid::new_v4().to_string(), &identity.default_session_id).unwrap();
+        assert!(load_required(&manifest, wrong_scope).is_err());
+        let lease = load_required(&manifest, expected_scope).unwrap();
         // Read-only validation is usable even while the running instance holds
         // leases; it checks metadata without attempting to acquire ownership.
-        assert_eq!(
-            inspect(selected.require_manifest().unwrap()).unwrap().0,
-            identity
-        );
-        assert!(load_required(&selected).is_err());
-        assert!(fork_instance(&selected).is_err());
-        assert!(check_init(&selected, &config).is_err());
+        assert_eq!(inspect(&manifest).unwrap().0, identity);
+        assert!(load_required(&manifest, expected_scope).is_err());
+        assert!(fork_instance(&data_root, &manifest).is_err());
         let restored_root = root.join("restored");
-        fs::create_dir(&restored_root).unwrap();
-        fs::write(restored_root.join("gateway.toml"), "# fixture").unwrap();
         let restored_directory = restored_root
             .join("data/instances")
             .join(&identity.instance_id);
         fs::create_dir_all(&restored_directory).unwrap();
-        fs::copy(&manifest, restored_directory.join("instance.toml")).unwrap();
+        let restored_manifest = restored_directory.join("instance.toml");
+        fs::copy(&manifest, &restored_manifest).unwrap();
         fs::copy(&paths.soul, restored_directory.join("SOUL.md")).unwrap();
         fs::copy(
             &paths.persona_identity,
             restored_directory.join("IDENTITY.md"),
         )
         .unwrap();
-        let restored = deployment(
-            &restored_root,
-            Some(&format!("instances/{}/instance.toml", identity.instance_id)),
-        );
-        assert!(load_required(&restored).is_err());
+        assert!(load_required(&restored_manifest, expected_scope).is_err());
         drop(lease);
-        let restored_lease = load_required(&restored).unwrap();
-        assert!(load_required(&selected).is_err());
+        let restored_lease = load_required(&restored_manifest, expected_scope).unwrap();
+        assert!(load_required(&manifest, expected_scope).is_err());
         drop(restored_lease);
         let data_lock = OpenOptions::new()
             .read(true)
@@ -599,7 +603,7 @@ mod tests {
             .open(paths.root.join(".owner.lock"))
             .unwrap();
         data_lock.try_lock().unwrap();
-        assert!(load_required(&selected)
+        assert!(load_required(&manifest, expected_scope)
             .err()
             .unwrap()
             .to_string()
@@ -609,12 +613,11 @@ mod tests {
         changed.default_session_id = Uuid::new_v4().to_string();
         fs::write(&manifest, toml::to_string(&changed).unwrap()).unwrap();
         assert_eq!(inspect(&manifest).unwrap().0, changed);
-        let root_before = fs::read(&selected.runtime_config).unwrap();
-        let (independent, new_manifest) = fork_instance(&selected).unwrap();
+        let data_before_fork = fs::read(&manifest).unwrap();
+        let (independent, new_manifest) = fork_instance(&data_root, &manifest).unwrap();
         assert_ne!(independent.instance_id, identity.instance_id);
         assert_ne!(independent.default_session_id, changed.default_session_id);
-        assert_eq!(fs::read(&selected.runtime_config).unwrap(), root_before);
-        assert_eq!(inspect(&manifest).unwrap().0, changed);
+        assert_eq!(fs::read(&manifest).unwrap(), data_before_fork);
         let connection =
             rusqlite::Connection::open(new_manifest.parent().unwrap().join("kaguya.db")).unwrap();
         let retained: String = connection
@@ -648,15 +651,14 @@ mod tests {
     fn init_and_fork_clean_unlocked_staging_dirs_and_preserve_locked_staging_dirs() {
         let root = std::env::temp_dir().join(format!("kaguya staging {}", Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
-        fs::write(root.join("gateway.toml"), "# component fixture").unwrap();
+        let data_root = root.join("data");
         fs::write(root.join("soul.md"), "original soul").unwrap();
         fs::write(root.join("persona.md"), "original persona identity").unwrap();
         let mut config = GatewayConfig::default();
-        config.files.soul_path = root.join("soul.md");
-        config.files.identity_path = root.join("persona.md");
-        let selection = deployment(&root, None);
+        config.init_templates.soul_path = root.join("soul.md");
+        config.init_templates.identity_path = root.join("persona.md");
 
-        let instances_dir = selection.portable_root.join("instances");
+        let instances_dir = data_root.join("instances");
         fs::create_dir_all(&instances_dir).unwrap();
         let stale = instances_dir.join(format!("{STAGING_PREFIX}stale-1111"));
         let stale_lock = staging_lock_path(&stale);
@@ -664,7 +666,8 @@ mod tests {
         fs::write(&stale_lock, b"").unwrap();
         fs::write(stale.join("partial.tmp"), b"interrupted").unwrap();
 
-        let orphan_lock = instances_dir.join(format!("{STAGING_PREFIX}orphan-9999{STAGING_LOCK_SUFFIX}"));
+        let orphan_lock =
+            instances_dir.join(format!("{STAGING_PREFIX}orphan-9999{STAGING_LOCK_SUFFIX}"));
         fs::write(&orphan_lock, b"").unwrap();
 
         let active = instances_dir.join(format!("{STAGING_PREFIX}active-2222"));
@@ -679,13 +682,13 @@ mod tests {
         active_lock.try_lock().unwrap();
 
         // Read-only precondition check must never touch staging directories.
-        check_init(&selection, &config).unwrap();
+        check_init(&data_root, &config.init_templates).unwrap();
         assert!(stale.exists());
         assert!(stale_lock.exists());
         assert!(orphan_lock.exists());
         assert!(active.exists());
 
-        let (identity, manifest) = init_instance(&selection, &config).unwrap();
+        let (_identity, manifest) = init_instance(&data_root, &config.init_templates).unwrap();
         let instance_dir = manifest.parent().unwrap();
         assert!(
             !stale.exists(),
@@ -707,18 +710,14 @@ mod tests {
         assert!(!instance_dir.join("kaguya.db").exists());
 
         // Fork must likewise clean any unlocked stale staging dir while preserving locked ones.
-        let selected = deployment(
-            &root,
-            Some(&format!("instances/{}/instance.toml", identity.instance_id)),
-        );
         let stale_fork = instances_dir.join(format!("{STAGING_PREFIX}fork-stale-3333"));
         let stale_fork_lock = staging_lock_path(&stale_fork);
         fs::create_dir(&stale_fork).unwrap();
         fs::write(&stale_fork_lock, b"").unwrap();
-        assert!(inspect(selected.require_manifest().unwrap()).is_ok());
+        assert!(inspect(&manifest).is_ok());
         assert!(stale_fork.exists());
 
-        let (_, _forked_manifest) = fork_instance(&selected).unwrap();
+        let (_, _forked_manifest) = fork_instance(&data_root, &manifest).unwrap();
         assert!(!stale_fork.exists());
         assert!(!stale_fork_lock.exists());
         assert!(active.exists());
@@ -732,7 +731,11 @@ mod tests {
         let root = std::env::temp_dir().join(format!("kaguya-corrupt-{}", Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         let identity = InstanceIdentity::new();
-        fs::write(root.join("instance.toml"), toml::to_string(&identity).unwrap()).unwrap();
+        fs::write(
+            root.join("instance.toml"),
+            toml::to_string(&identity).unwrap(),
+        )
+        .unwrap();
         fs::write(root.join("SOUL.md"), "soul").unwrap();
         fs::write(root.join("IDENTITY.md"), "identity").unwrap();
         let db_path = root.join("kaguya.db");
@@ -779,12 +782,12 @@ mod tests {
         fs::write(root.join("persona.md"), "persona").unwrap();
         // Invalid SQLite content forces `copy_db` to fail inside staging.
         fs::write(root.join("corrupt.db"), b"not a sqlite file").unwrap();
-        let selection = deployment(&root, None);
+        let data_root = root.join("data");
         let fixed = InstanceIdentity::new();
-        let instances_dir = selection.portable_root.join("instances");
+        let instances_dir = data_root.join("instances");
 
         let err = create_instance(
-            &selection,
+            &data_root,
             fixed.clone(),
             &root.join("soul.md"),
             &root.join("persona.md"),
@@ -802,7 +805,7 @@ mod tests {
         // Missing source fails before creating any directories.
         let missing_fixed = InstanceIdentity::new();
         assert!(create_instance(
-            &selection,
+            &data_root,
             missing_fixed.clone(),
             &root.join("missing.md"),
             &root.join("persona.md"),
@@ -824,15 +827,14 @@ mod tests {
 
         let root = std::env::temp_dir().join(format!("kaguya-fork-events-{}", Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
-        fs::write(root.join("gateway.toml"), "# component fixture").unwrap();
+        let data_root = root.join("data");
         fs::write(root.join("soul.md"), "soul").unwrap();
         fs::write(root.join("persona.md"), "persona").unwrap();
         let mut config = GatewayConfig::default();
-        config.files.soul_path = root.join("soul.md");
-        config.files.identity_path = root.join("persona.md");
+        config.init_templates.soul_path = root.join("soul.md");
+        config.init_templates.identity_path = root.join("persona.md");
 
-        let unselected = deployment(&root, None);
-        let (src_id, src_manifest) = init_instance(&unselected, &config).unwrap();
+        let (src_id, src_manifest) = init_instance(&data_root, &config.init_templates).unwrap();
         let src_db_path = src_manifest.parent().unwrap().join("kaguya.db");
         let (inp_id, gen_id) = {
             let db = KaguyaDb::open(&src_db_path).unwrap();
@@ -872,11 +874,7 @@ mod tests {
             (inp.id, gen_rec.id)
         };
 
-        let selected = deployment(
-            &root,
-            Some(&format!("instances/{}/instance.toml", src_id.instance_id)),
-        );
-        let (fork_id, fork_manifest) = fork_instance(&selected).unwrap();
+        let (fork_id, fork_manifest) = fork_instance(&data_root, &src_manifest).unwrap();
         let fork_dir = fork_manifest.parent().unwrap();
         assert!(!fork_dir.join("kaguya.db-wal").exists());
         assert!(!fork_dir.join("kaguya.db-shm").exists());
@@ -909,6 +907,37 @@ mod tests {
 
         drop(src_rag);
         drop(src_store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fork_instance_rejects_file_data_root_before_acquiring_locks() {
+        let root = std::env::temp_dir().join(format!("kaguya-fork-file-{}", Uuid::new_v4()));
+        let src_data_root = root.join("src-data");
+        let file_data_root = root.join("not-a-dir");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("SOUL.md"), "soul").unwrap();
+        fs::write(root.join("IDENTITY.md"), "identity").unwrap();
+        fs::write(&file_data_root, "regular file").unwrap();
+
+        let templates = InitTemplatesConfig {
+            soul_path: root.join("SOUL.md"),
+            identity_path: root.join("IDENTITY.md"),
+        };
+        let (_src_id, src_manifest) = init_instance(&src_data_root, &templates).unwrap();
+        let src_dir = src_manifest.parent().unwrap();
+        assert!(!src_dir.join(".instance.lock").exists());
+
+        let err = fork_instance(&file_data_root, &src_manifest).unwrap_err();
+        assert!(
+            err.to_string().contains("data_root must be a directory"),
+            "{err}"
+        );
+        assert!(
+            !src_dir.join(".instance.lock").exists(),
+            "fork_instance should reject file data_root before creating source lock files"
+        );
+
         fs::remove_dir_all(root).unwrap();
     }
 }

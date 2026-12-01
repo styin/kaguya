@@ -138,7 +138,7 @@ cd talker
 uvx ruff check .
 uvx ruff format --check .
 uv venv
-uv pip install pydantic-settings opuslib grpcio protobuf httpx pytest pytest-asyncio
+uv pip install pydantic opuslib grpcio protobuf httpx pytest pytest-asyncio
 uv run --no-project pytest tests/ -v
 ```
 
@@ -147,7 +147,7 @@ Type checking:
 ```sh
 cd talker
 uv venv
-uv pip install pydantic-settings opuslib grpcio httpx mypy
+uv pip install pydantic opuslib grpcio httpx mypy
 uv run --no-project mypy config.py binding.py main.py server.py voice/ inference/ --ignore-missing-imports
 ```
 

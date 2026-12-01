@@ -2,7 +2,7 @@
 
 **Component:** Gateway development endpoint and React/Vite Console
 **Version:** 0.1.0
-**Updated:** 2026-11-28
+**Updated:** 2026-12-01
 
 This document describes the implemented endpoint and Console contract. The
 [implementation plan](implementation-plan-v0.1.0.md) owns build order and acceptance
@@ -19,20 +19,19 @@ Supervisor through Vite's development proxy for process controls and logs.
 | `/ws` | Gateway | Text, control, raw audio ingress, and semantic metadata egress |
 | `/health` | Gateway | Liveness response |
 | `/runtime/status` | Gateway | Instance/session identity and capability lifecycle snapshot consumed by Supervisor |
-| `/api/app/*`, `/api/process/*` | Rust Supervisor, through Console proxy | Application and process lifecycle/status |
+| `/api/app/*`, `/api/process/*` | Rust Supervisor, through Console proxy | Application and process lifecycle/status (`kaguya_app` group card plus per-process controls) |
 | `/api/logs/stream` | Rust Supervisor, through Console proxy | Captured process logs over SSE |
-| `/api/standalone/logs/stream` | Console server plugin | Logs from direct debugging processes |
 
 Gateway serves its development endpoint with the `dev-console` Cargo feature.
 The Console does not implement a separate debug WebSocket. Gateway remains the
 owner of session state, routing and tool semantics; Supervisor owns managed app
-processes and sandbox resources. Console's server plugin additionally supports
-explicit direct debugging launches and prevents them from running alongside its
-managed app controls.
+processes and sandbox resources. Console routes both whole-app (`kaguya_app`) and
+individual process controls (for example under the `dev_standalone` `on_demand`
+profile) through Supervisor's single process and log pipeline.
 
 The implemented files are [Gateway endpoint](../gateway/src/services/endpoint.rs),
 [Console server plugin](../console/server/plugin.ts),
-[launch selection](../console/server/runtime-selection.mjs), and
+[plan resolver](../console/server/resolve-plan.mjs), and
 [Supervisor server](../supervisor/src/server.rs).
 
 ## 2. Deployment Selection
@@ -48,20 +47,18 @@ npm run dev -- --runtime-config ../config/kaguya.local.toml --profile app
 
 CLI runtime root/profile selection overrides environment selection, followed by
 root discovery and the file's selected profile. Invalid explicit selections fail.
-Console obtains the validated instance/session pair through Gateway's read-only
-`show-config` command before starting children. That pair and the selected absolute
-runtime root/profile override child environment values.
+Console invokes `kaguya-supervisor resolve-plan` without parsing TOML in Node,
+receives the resolved Supervisor origin, Gateway HTTP/WS proxy targets, and scope,
+and launches Supervisor with `KAGUYA_SUPERVISOR_AUTOSTART=false`.
 
-`config/kaguya.runtime.toml` describes process commands, cwd, environment, bind
-addresses and endpoints. There is no Console-specific process configuration file.
-Current `command` and `command_win32` strings are trusted shell input. The Console
-parser supports a documented single-line TOML subset and rejects unsupported
-selection syntax. Shared reader/launch descriptor work remains R1d.
-
-The current Vite proxy targets Gateway at `127.0.0.1:8080` and Supervisor at
-`127.0.0.1:3001`; deriving these addresses from the deployment is still R1d work.
-The browser uses its page host for `/ws`. The dev server runs on port 3000 by
-default. These are development surfaces, not an authenticated remote deployment.
+`config/kaguya.runtime.toml` describes structured process launch descriptors
+(`[processes.<name>.command]`, `shell = false` by default), cwd, environment
+(`String` or `{ env = "VAR_NAME" }`, with `KAGUYA_*` disallowed), bind
+addresses, endpoints, and `[llm]`. There is no Console-specific process
+configuration file. Vite proxies (`/ws`, `/health`) and `/api/*` targets are
+derived dynamically from Supervisor's resolved plan; the dev server runs on
+port 3000 by default. These are development surfaces, not an authenticated
+remote deployment.
 
 ## 3. WebSocket Connection
 
@@ -106,7 +103,7 @@ JSON metadata has an `event_type` discriminator and a nested `data` object.
 | `response_started` | `{ "seq": 13, "generation_id": "...", "triggered_by": [{ "id": "...", "kind": "..." }] }` |
 | `sentence` | `{ "generation_id": "...", "text": "..." }` |
 | `emotion` | `{ "generation_id": "...", "emotion": "joy" }` |
-| `response_complete` | `{ "seq": 13, "generation_id": "...", "interrupted": false, "content": "...", "emotions": ["joy"] }` |
+| `response_complete` | `{ "seq": 13, "generation_id": "...", "outcome": "completed", "content": "...", "emotions": ["joy"] }` (`outcome` is `"completed" \| "interrupted" \| "failed" \| "abandoned"`) |
 | `user_input` | `{ "seq": 12, "input_id": "...", "text": "...", "channel": "voice" \| "typed" }` |
 
 `user_input` echoes both voice transcripts and typed commands strictly from
@@ -154,9 +151,10 @@ Gateway and voice gRPC use TCP. Raw Listener audio uses a separate TCP connectio
 Browser audio uses AudioWorklet and requires microphone permission; device/sample
 rate behavior still needs supported-browser and supported-host validation.
 
-Runtime paths use platform path helpers. Windows supports `command_win32`, and
-Console termination uses `taskkill /T /F`; Unix launches use Bash and SIGTERM.
-These existing behaviors do not establish complete process-tree or graceful
+Runtime paths use platform path helpers. Supervisor launches processes with
+`shell = false` by default (using `[...command.unix]` / `[...command.windows]`
+overrides) and terminates Windows process trees with `taskkill` or Unix processes
+with `SIGTERM`. These existing behaviors do not establish complete process-tree or graceful
 shutdown acceptance on every host. Supervisor's native process handling and
 sandbox backend contracts are documented separately in
 [sandbox deployment testing](sandbox-backend-deployment-testing.md).
@@ -171,8 +169,6 @@ limits.
 
 The implementation plan tracks the remaining work:
 
-- **R1d:** Unified runtime readers, endpoint/proxy derivation and structured launch
-  descriptors.
 - **R7:** Full task/tool/Reasoner transcript rows, policy views, and richer UI recovery controls.
 - **R2/R7:** Correlated approval controls and policy state.
 - **R3–R7:** Task, workspace, execution and Reasoner events/views.

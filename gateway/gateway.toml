@@ -1,12 +1,10 @@
-[server]
-ws_addr   = "127.0.0.1:8080"
-grpc_addr = "0.0.0.0:50051"
-
-[files]
+[init_templates]
 # Initialization sources, resolved relative to this settings file. At runtime,
 # persona files are read from the instance-owned data directory.
-soul_path      = "../config/SOUL.md"
-identity_path  = "../config/IDENTITY.md"
+soul_path     = "../config/SOUL.md"
+identity_path = "../config/IDENTITY.md"
+
+[files]
 workspace_root = ".."
 
 [history]
@@ -35,9 +33,3 @@ max_storage_chars = 4096
 # Set to bound individual result/export lengths (REF-010).
 # max_chars_per_result = 400
 # max_chars_per_md_entry = 300
-
-[supervisor]
-# Runtime control plane. The Gateway requests an opaque sandbox handle here;
-# backend choice, limits, prewarming, and cleanup live in kaguya.runtime.toml.
-# KAGUYA_SUPERVISOR_URL overrides this value when Supervisor launches Gateway.
-url = "http://127.0.0.1:3001"

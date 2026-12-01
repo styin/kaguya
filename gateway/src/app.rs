@@ -13,7 +13,7 @@ use crate::capabilities::RagCapability;
 use crate::clients::audio_sink::ListenerAudioSink;
 use crate::clients::reasoner::ReasonerManager;
 use crate::clients::talker::TalkerClient;
-use crate::config::GatewayConfig;
+use crate::config::{GatewayConfig, GatewayStartupConfig};
 use crate::core::input_stream;
 use crate::core::narration::NarrationFilter;
 use crate::core::output::OutputManager;
@@ -33,18 +33,15 @@ use crate::telemetry::TelemetryClient;
 use crate::tools::ToolRegistry;
 use kaguya_protocol::proto;
 
-pub async fn run(
-    selection: crate::deployment::DeploymentSelection,
-    mut config: GatewayConfig,
-) -> anyhow::Result<()> {
+pub async fn run(startup: GatewayStartupConfig, config: GatewayConfig) -> anyhow::Result<()> {
     info!("Kaguya Gateway starting");
     let mut lifecycle = LifecycleSupervisor::new();
 
-    let instance_lease = instance::load_required(&selection)?;
+    let expected_scope = startup.validate()?;
+    let instance_lease = instance::load_required(&startup.manifest_path, expected_scope)?;
     let scope = instance_lease.identity.scope()?;
-    config.files.soul_path = instance_lease.paths.soul.clone();
-    config.files.identity_path = instance_lease.paths.persona_identity.clone();
-    let clients = config.resolved_clients();
+    let soul_path = instance_lease.paths.soul.clone();
+    let identity_path = instance_lease.paths.persona_identity.clone();
 
     // ── Channels ──
     let (control_tx, control_rx) = mpsc::channel::<ControlSignal>(64);
@@ -78,7 +75,7 @@ pub async fn run(
             "marked leftover in-flight records as abandoned on startup"
         );
     }
-    let persona = Persona::load(&config.files.soul_path, &config.files.identity_path).await?;
+    let persona = Persona::load(&soul_path, &identity_path).await?;
     let rag_engine = RagEngine::with_db(&config.rag, db)?;
     let rag_embedder = rag_engine.embedder.clone();
     let rag: Arc<dyn RagCapability> = Arc::new(rag_engine);
@@ -87,15 +84,20 @@ pub async fn run(
     let listener_connection = lifecycle.register_connection("listener");
     let reasoner_connection = lifecycle.register_connection("reasoner");
     reasoner_connection.set_readiness(Readiness::Stopped);
+    if startup.capabilities.reasoner_expected {
+        warn!(
+            "reasoner is marked expected in startup config, but the Reasoner service is not yet implemented"
+        );
+    }
 
     // ── Supervisor-owned Sandbox Provider ──
     // Gateway holds only the client; it acquires an opaque handle lazily on the
     // first tool call. Backend policy and resource lifecycle stay in Supervisor.
-    let supervisor_url = config.supervisor.resolved_url();
-    let telemetry = TelemetryClient::new(&supervisor_url, "gateway", scope);
+    let supervisor_url = &startup.endpoints.supervisor_url;
+    let telemetry = TelemetryClient::new(supervisor_url, "gateway", scope);
     // A Supervisor serving another instance/session stops startup; an
     // unreachable one only disables the sandbox tool.
-    let sandbox = Arc::new(SandboxClient::connect(&supervisor_url, scope).await?);
+    let sandbox = Arc::new(SandboxClient::connect(supervisor_url, scope).await?);
 
     let tools = ToolRegistry::new(
         config.files.workspace_root.clone(),
@@ -103,7 +105,7 @@ pub async fn run(
         Some(Arc::clone(&sandbox)),
     );
     let reasoner = ReasonerManager::new(
-        clients.reasoner_addr.clone(),
+        startup.endpoints.reasoner_addr.clone(),
         task_spawner.clone(),
         reasoner_connection,
         scope,
@@ -116,7 +118,7 @@ pub async fn run(
         task_spawner.clone(),
     );
     let talker = TalkerClient::new(
-        clients.talker_addr.clone(),
+        startup.endpoints.talker_addr.clone(),
         task_spawner.clone(),
         talker_connection,
         scope,
@@ -132,7 +134,7 @@ pub async fn run(
     }
 
     // ── gRPC server (RouterControlService only) ──
-    let grpc_addr = config.server.grpc_addr.parse()?;
+    let grpc_addr: std::net::SocketAddr = startup.bind.grpc_addr.parse()?;
     let control_svc = ControlServiceImpl::new(control_tx.clone(), scope);
     lifecycle.spawn("grpc_control_server", async move {
         info!(addr = %grpc_addr, "gRPC control server listening");
@@ -150,7 +152,7 @@ pub async fn run(
     // ── Voice-stack connections (Talker + Listener recovery loops) ──
     let last_memory_md = rag.export_memory_md().await;
     let listener_audio = ListenerAudioSink::new();
-    let listener_enabled = config.listener_enabled();
+    let listener_enabled = startup.capabilities.listener_enabled;
     if !listener_enabled {
         listener_connection.set_readiness(Readiness::Stopped);
         info!("Listener disabled by runtime profile (text-only mode)");
@@ -162,7 +164,7 @@ pub async fn run(
             identity_md: persona.identity().await,
             memory_md: last_memory_md.clone(),
         }));
-    let expected_voice_stack = config.runtime.runtime_expected("voice_stack");
+    let expected_voice_stack = startup.capabilities.talker_expected;
     let shutdown_token = lifecycle.shutdown_token();
     let binding_failure = Arc::new(RwLock::<Option<String>>::new(None));
 
@@ -187,8 +189,8 @@ pub async fn run(
     if listener_enabled {
         let shutdown = shutdown_token.clone();
         lifecycle.spawn("listener_recovery", {
-            let grpc_endpoint = clients.listener_grpc_addr.clone();
-            let audio_addr = clients.listener_audio_addr.clone();
+            let grpc_endpoint = startup.endpoints.listener_grpc_addr.clone();
+            let audio_addr = startup.endpoints.listener_audio_addr.clone();
             let spawner = task_spawner.clone();
             let conn = listener_connection.clone();
             let audio = listener_audio.clone();
@@ -235,7 +237,7 @@ pub async fn run(
                 scope,
             },
         });
-        let ws_addr = config.server.ws_addr.clone();
+        let ws_addr = startup.bind.ws_addr.clone();
         lifecycle.spawn("websocket_endpoint", async move {
             let app = endpoint::router(endpoint_state);
             let listener = match tokio::net::TcpListener::bind(&ws_addr).await {
@@ -260,8 +262,8 @@ pub async fn run(
         let talker_w = talker.clone();
         let rag_w = rag.clone();
         let shared_persona_w = shared_persona.clone();
-        let soul_path = config.files.soul_path.clone();
-        let identity_path = config.files.identity_path.clone();
+        let soul_path = soul_path.clone();
+        let identity_path = identity_path.clone();
 
         let (watch_tx, mut watch_rx) = mpsc::channel::<PathBuf>(16);
         let mut watcher = RecommendedWatcher::new(

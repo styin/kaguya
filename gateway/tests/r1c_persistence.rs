@@ -1519,13 +1519,7 @@ mod ws_replay {
             .unwrap()
             .unwrap();
         output.send_sentence(&g1.id, "Second sentence after connect.");
-        output.send_response_complete(
-            seq,
-            &g1.id,
-            EventOutcome::Completed,
-            Some(full),
-            &emotions,
-        );
+        output.send_response_complete(seq, &g1.id, EventOutcome::Completed, Some(full), &emotions);
 
         let f1 = ws.next_json().await;
         assert_eq!(f1["event_type"], "sentence");

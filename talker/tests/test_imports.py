@@ -1,7 +1,7 @@
 """Smoke test: verify all written modules import and instantiate correctly.
 
 Run from talker/: python -m pytest tests/test_imports.py -v
-Requires: pydantic-settings, opuslib, grpcio. Proto stubs are committed — grpcio-tools
+Requires: pydantic, opuslib, grpcio. Proto stubs are committed — grpcio-tools
 not needed to run tests. Does NOT require RealtimeSTT, RealtimeTTS, or llama.cpp.
 """
 

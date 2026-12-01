@@ -33,11 +33,16 @@ there is no instance/session routing or multiplexing. Shared workers and
 concurrent sessions remain a future architecture.
 
 Before loading voice dependencies or opening ports, voice startup requires and
-validates `KAGUYA_INSTANCE_ID` and `KAGUYA_SESSION_ID`. Managed and Console
-launchers derive them from the selected manifest; standalone startup must supply
-them explicitly. Talker, Listener gRPC, and raw audio ingress share one immutable
-`InstanceSessionBinding`. Requests assert this configured pair; the first RPC
-cannot claim or rebind the process. The voice process never reads the manifest.
+validates `--startup-config <path|->` (`VoiceStartupConfig`, `schema_version = 1`),
+which carries the validated `scope` (`instance_id`, `session_id`), bind
+addresses, `llm_base_url`, and `disable_dotenv = true`. Supervisor pipes this
+JSON over `stdin` (`--startup-config -`) for managed launches, while standalone
+startup passes a resolved file path (for example from
+`kaguya-supervisor resolve-plan --service voice_stack`). Voice does not read
+`.env`, `KAGUYA_*` environment selectors, or the manifest. Talker, Listener
+gRPC, and raw audio ingress share one immutable `InstanceSessionBinding`.
+Requests assert this configured pair; the first RPC cannot claim or rebind the
+process.
 
 The canonical [protobuf schema](../proto/kaguya/v1/kaguya.proto) defines
 `SessionRef { InstanceId instance_id, SessionId session_id }`; each named ID

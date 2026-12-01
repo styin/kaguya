@@ -203,8 +203,8 @@ once from the repository root; persona templates are copied without modifying
 their originals, and the instance starts with an empty memory store:
 
 ```sh
-cargo run --manifest-path gateway/Cargo.toml -- init-instance --dry-run --runtime-config config/kaguya.local.toml
-cargo run --manifest-path gateway/Cargo.toml -- init-instance --runtime-config config/kaguya.local.toml
+cargo run --manifest-path supervisor/Cargo.toml -- init-instance --dry-run --runtime-config config/kaguya.local.toml
+cargo run --manifest-path supervisor/Cargo.toml -- init-instance --runtime-config config/kaguya.local.toml
 ```
 
 `--dry-run` prints the paths init would use and creates nothing.
@@ -212,14 +212,14 @@ cargo run --manifest-path gateway/Cargo.toml -- init-instance --runtime-config c
 external path. `fork-instance` is the explicit operation for copying a selected
 instance with its existing persona and RAG data under new IDs.
 
-The JSON output contains `manifest_reference`. Set that value as `[instance]
+The JSON output contains `manifest_reference`. Set that value as `[instance]`
 `manifest` in your local runtime file. `init-instance` and `fork-instance`
 print their selection handoff and never rewrite deployment configuration.
 
 Inspect the selected paths without launching processes or writing data:
 
 ```sh
-cargo run --manifest-path gateway/Cargo.toml -- show-config --runtime-config config/kaguya.local.toml
+cargo run --manifest-path supervisor/Cargo.toml -- show-config --runtime-config config/kaguya.local.toml
 ```
 
 For managed startup:
@@ -228,24 +228,24 @@ For managed startup:
 cargo run --manifest-path supervisor/Cargo.toml -- --runtime-config config/kaguya.local.toml
 ```
 
-For direct debugging, first supply the voice terminal with the pair validated
-from that same selected deployment. For example, in PowerShell from the repository root:
-
-```powershell
-$deployment = cargo run --quiet --manifest-path gateway/Cargo.toml -- show-config --runtime-config config/kaguya.local.toml | ConvertFrom-Json
-$env:KAGUYA_INSTANCE_ID = $deployment.instance.instance_id
-$env:KAGUYA_SESSION_ID = $deployment.instance.default_session_id
-```
-
-Missing or invalid IDs stop voice startup. Supervisor and Console launchers
-supply these variables automatically. Then run in separate terminals:
+For direct single-service debugging, resolve per-service startup payloads from
+that same deployment and pass them via `--startup-config <path>`:
 
 ```sh
-# Talker (in the terminal configured above)
-cd talker && uv run python main.py
+cargo run --quiet --manifest-path supervisor/Cargo.toml -- resolve-plan --service voice_stack --runtime-config config/kaguya.local.toml > voice.startup.json
+cargo run --quiet --manifest-path supervisor/Cargo.toml -- resolve-plan --service gateway --runtime-config config/kaguya.local.toml > gateway.startup.json
+```
+
+Missing or invalid startup payloads stop service startup; managed launches pipe
+this JSON over `stdin` (`--startup-config -`) automatically and strip inherited
+`KAGUYA_*` environment variables. Then run in separate terminals:
+
+```sh
+# Talker (from talker/)
+cd talker && uv run python main.py --startup-config ../voice.startup.json
 
 # Gateway (from repository root)
-cargo run --manifest-path gateway/Cargo.toml --features dev-console -- --runtime-config config/kaguya.local.toml
+cargo run --manifest-path gateway/Cargo.toml --features dev-console -- run --startup-config gateway.startup.json
 
 # Open the dev WebSocket
 echo '{"type":"text","content":"hello"}' | websocat -n1 ws://127.0.0.1:8080/ws

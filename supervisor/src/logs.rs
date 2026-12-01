@@ -108,7 +108,7 @@ impl Default for LogStore {
 
 fn normalize_source(source: &str) -> String {
     match source {
-        "gateway" | "gateway_standalone" | "kaguya_app" => "gateway".to_string(),
+        "gateway" | "kaguya_app" => "gateway".to_string(),
         "voice_stack" => "talker".to_string(),
         other => other.to_string(),
     }

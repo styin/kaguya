@@ -3,20 +3,8 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Plugin } from "vite";
-import type { AppStatusSnapshot, ProcessInfo, ProcessStatus, LogEntry } from "../src/types";
-import {
-  consoleLaunchPlan,
-  resolveRuntimeSelection,
-  resolveLaunchSession,
-} from "./runtime-selection.mjs";
-
-const SUPERVISOR_ORIGIN = "http://127.0.0.1:3001";
-const MAX_LOG_ENTRIES = 10_000;
-const LOCAL_LOG_ID_START = 1_000_000_000;
-// eslint-disable-next-line no-control-regex
-const ANSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
-const SPINNER_RE = /^[\u2800-\u28ff]\s/;
-const VOICE_STATUS_SPINNER_RE = /^(?:[\\|/-]\s*)?(?:recording|speak now)\s*$/i;
+import type { AppStatusSnapshot, ProcessInfo, ProcessStatus } from "../src/types";
+import { lookupEnv, resolveBinaryPath, supervisorChildEnv } from "./resolve-plan.mjs";
 
 type ProcessAction = "start" | "stop" | "restart";
 
@@ -25,42 +13,29 @@ interface ActionResult {
   error?: string | null;
 }
 
-interface StandaloneProcessConfig {
-  name: string;
-  label: string;
-  command: string;
-  cwd: string;
-  env?: Record<string, string>;
+export interface DeploymentPlan {
+  schemaVersion: number;
+  runtimeConfig: string;
+  profile?: string;
+  supervisorAddr: string;
+  supervisorOrigin: string;
+  gatewayHttpTarget?: string;
+  gatewayWsTarget?: string;
+  scope: { instance_id: string; session_id: string };
 }
 
-interface StandaloneProcessState {
-  config: StandaloneProcessConfig;
-  child: ChildProcess | null;
-  status: ProcessStatus;
-  startedAt: number | null;
-  exitCode: number | null;
-  stopping: boolean;
-}
-
-type ConsoleLaunchPlan = ReturnType<typeof consoleLaunchPlan>;
-
-export function supervisorPlugin(): Plugin {
+export function supervisorPlugin(plan: DeploymentPlan): Plugin {
   let supervisor: ChildProcess | null = null;
   let cleanedUp = false;
 
   return {
     name: "kaguya-supervisor",
     configureServer(server) {
-      const selection = resolveRuntimeSelection();
-      const session = resolveLaunchSession(selection);
-      const plan = consoleLaunchPlan(selection, session);
-      const standalone = new StandaloneManager(plan.standalone);
-      supervisor = startRustSupervisor(plan.supervisorEnv);
+      supervisor = startRustSupervisor(plan);
 
       const cleanup = () => {
         if (cleanedUp) return;
         cleanedUp = true;
-        standalone.shutdown();
         stopRustSupervisor(supervisor);
         supervisor = null;
       };
@@ -78,12 +53,19 @@ export function supervisorPlugin(): Plugin {
 
       server.middlewares.use((req, res, next) => {
         if (!req.url?.startsWith("/api/")) return next();
-        void handleApi(req, res, standalone).catch((error: unknown) => {
-          if (res.headersSent) { res.end(); return; }
-          json(res, {
-            ok: false,
-            error: error instanceof Error ? error.message : String(error),
-          }, 503);
+        void handleApi(req, res, plan.supervisorOrigin).catch((error: unknown) => {
+          if (res.headersSent) {
+            res.end();
+            return;
+          }
+          json(
+            res,
+            {
+              ok: false,
+              error: error instanceof Error ? error.message : String(error),
+            },
+            503,
+          );
         });
       });
     },
@@ -93,29 +75,19 @@ export function supervisorPlugin(): Plugin {
 async function handleApi(
   req: http.IncomingMessage,
   res: http.ServerResponse,
-  standalone: StandaloneManager,
+  supervisorOrigin: string,
 ): Promise<void> {
-  const url = new URL(req.url ?? "/", SUPERVISOR_ORIGIN);
+  const url = new URL(req.url ?? "/", supervisorOrigin);
 
   if (url.pathname === "/api/app/status" && req.method === "GET") {
-    const app = await fetchSupervisorStatus();
-    json(res, composeConsoleStatus(app, standalone));
+    const app = await fetchSupervisorStatus(supervisorOrigin);
+    json(res, composeConsoleStatus(app));
     return;
   }
 
   if (url.pathname === "/api/process/status" && req.method === "GET") {
-    const app = await fetchSupervisorStatus();
-    json(res, composeConsoleStatus(app, standalone).processes);
-    return;
-  }
-
-  if (url.pathname === "/api/logs/stream" && req.method === "GET") {
-    proxyToSupervisor(req, res);
-    return;
-  }
-
-  if (url.pathname === "/api/standalone/logs/stream" && req.method === "GET") {
-    standalone.streamLogs(res);
+    const app = await fetchSupervisorStatus(supervisorOrigin);
+    json(res, composeConsoleStatus(app).processes);
     return;
   }
 
@@ -123,48 +95,58 @@ async function handleApi(
     url.pathname,
   );
   const action = processAction?.[2];
-  if (processAction && req.method === "POST" &&
-      (action === "start" || action === "stop" || action === "restart")) {
+  if (
+    processAction &&
+    req.method === "POST" &&
+    (action === "start" || action === "stop" || action === "restart")
+  ) {
     const name = processAction[1];
     if (name === "kaguya_app") {
-      await handleAppProcessAction(action, res, standalone);
+      await handleAppProcessAction(action, res, supervisorOrigin);
       return;
     }
-    if (standalone.has(name)) {
-      const app = await fetchSupervisorStatus();
-      json(res, standalone.apply(name, action, isAppActive(app)));
-      return;
-    }
-    proxyToSupervisor(req, res);
+    proxyToSupervisor(req, res, supervisorOrigin);
     return;
   }
 
-  if (url.pathname === "/api/app/start" && req.method === "POST") {
-    const runningStandalone = standalone.runningNames();
-    if (runningStandalone.length > 0) {
-      json(res, {
-        ok: false,
-        error: `stop standalone process(es) before starting app mode: ${runningStandalone.join(", ")}`,
-      });
-      return;
-    }
-    proxyToSupervisor(req, res);
-    return;
-  }
-
-  proxyToSupervisor(req, res);
+  proxyToSupervisor(req, res, supervisorOrigin);
 }
 
-function startRustSupervisor(env: ConsoleLaunchPlan["supervisorEnv"]): ChildProcess {
-  const supervisorDir = fileURLToPath(
-    new URL("../../supervisor/", import.meta.url),
-  );
-  const cargoToml = path.join(supervisorDir, "Cargo.toml");
-  const child = spawn("cargo", ["run", "--manifest-path", cargoToml], {
-    cwd: supervisorDir,
-    env,
-    shell: process.platform === "win32",
-    stdio: ["ignore", "inherit", "inherit"],
+function buildSupervisorSpawnSpec(
+  plan: DeploymentPlan,
+  env: NodeJS.ProcessEnv = process.env,
+  cwd: string = process.cwd(),
+  platform: string = process.platform,
+  supervisorDir?: string,
+): { command: string; args: string[]; cwd: string } {
+  const resolvedSupervisorDir =
+    supervisorDir ??
+    fileURLToPath(new URL("../../supervisor/", import.meta.url));
+  const supervisorBin = lookupEnv(env, "KAGUYA_SUPERVISOR_BIN", platform);
+  const useDirectBin =
+    typeof supervisorBin === "string" && supervisorBin.trim().length > 0;
+  const cargoToml = path.join(resolvedSupervisorDir, "Cargo.toml");
+  const runArgs = [
+    "run",
+    "--runtime-config",
+    plan.runtimeConfig,
+    ...(plan.profile ? ["--profile", plan.profile] : []),
+  ];
+  const command = useDirectBin ? resolveBinaryPath(supervisorBin, cwd) : "cargo";
+  const args = useDirectBin
+    ? runArgs
+    : ["run", "--manifest-path", cargoToml, "--", ...runArgs];
+  return { command, args, cwd: resolvedSupervisorDir };
+}
+
+function startRustSupervisor(plan: DeploymentPlan): ChildProcess {
+  const { command, args, cwd } = buildSupervisorSpawnSpec(plan);
+
+  const child = spawn(command, args, {
+    cwd,
+    env: supervisorChildEnv(plan) as unknown as NodeJS.ProcessEnv,
+    shell: false,
+    stdio: ["ignore", "inherit", "inherit"] as const,
     windowsHide: true,
   });
 
@@ -200,8 +182,9 @@ function stopRustSupervisor(child: ChildProcess | null): void {
 function proxyToSupervisor(
   req: http.IncomingMessage,
   res: http.ServerResponse,
+  supervisorOrigin: string,
 ): void {
-  const target = new URL(req.url ?? "/", SUPERVISOR_ORIGIN);
+  const target = new URL(req.url ?? "/", supervisorOrigin);
   const proxyReq = http.request(
     target,
     {
@@ -229,33 +212,33 @@ function proxyToSupervisor(
   req.pipe(proxyReq);
 }
 
-async function fetchSupervisorStatus(): Promise<AppStatusSnapshot> {
-  const res = await fetch(`${SUPERVISOR_ORIGIN}/api/app/status`, {
+async function fetchSupervisorStatus(
+  supervisorOrigin: string,
+): Promise<AppStatusSnapshot> {
+  const res = await fetch(`${supervisorOrigin}/api/app/status`, {
     signal: AbortSignal.timeout(1000),
   });
   if (!res.ok) throw new Error(`supervisor status unavailable (${res.status})`);
-  const status = await res.json() as AppStatusSnapshot;
-  if (!status || !["stopped", "running", "degraded", "stopping"].includes(status.state) ||
-      !Array.isArray(status.processes)) {
+  const status = (await res.json()) as AppStatusSnapshot;
+  if (
+    !status ||
+    !["stopped", "running", "degraded", "stopping"].includes(status.state) ||
+    !Array.isArray(status.processes)
+  ) {
     throw new Error("supervisor returned invalid app status");
   }
   return status;
 }
 
-function composeConsoleStatus(
-  app: AppStatusSnapshot,
-  standalone: StandaloneManager,
-): AppStatusSnapshot {
+function composeConsoleStatus(app: AppStatusSnapshot): AppStatusSnapshot {
   const appActive = isAppActive(app);
-  const standaloneProcesses = standalone.status(appActive);
-  const runningStandalone = standalone.runningNames();
   const appCard: ProcessInfo = {
     name: "kaguya_app",
     label: "Kaguya App",
     managed: true,
     status: appStatusToProcessStatus(app),
     group: "app",
-    blocked_by: runningStandalone,
+    blocked_by: [],
     children: appActive
       ? app.processes.map((process) => ({
           name: process.name,
@@ -270,7 +253,7 @@ function composeConsoleStatus(
 
   return {
     ...app,
-    processes: [appCard, ...standaloneProcesses],
+    processes: [appCard, ...app.processes],
   };
 }
 
@@ -297,35 +280,29 @@ function appStatusToProcessStatus(app: AppStatusSnapshot): ProcessStatus {
 async function handleAppProcessAction(
   action: ProcessAction,
   res: http.ServerResponse,
-  standalone: StandaloneManager,
+  supervisorOrigin: string,
 ): Promise<void> {
   if (action === "stop") {
-    json(res, await supervisorAction("/api/app/shutdown"));
-    return;
-  }
-
-  const runningStandalone = standalone.runningNames();
-  if (runningStandalone.length > 0) {
-    json(res, {
-      ok: false,
-      error: `stop standalone process(es) before starting app mode: ${runningStandalone.join(", ")}`,
-    });
+    json(res, await supervisorAction(supervisorOrigin, "/api/app/shutdown"));
     return;
   }
 
   if (action === "restart") {
-    const stopped = await supervisorAction("/api/app/shutdown");
+    const stopped = await supervisorAction(supervisorOrigin, "/api/app/shutdown");
     if (!stopped.ok) {
       json(res, stopped);
       return;
     }
   }
-  json(res, await supervisorAction("/api/app/start"));
+  json(res, await supervisorAction(supervisorOrigin, "/api/app/start"));
 }
 
-async function supervisorAction(pathname: string): Promise<ActionResult> {
+async function supervisorAction(
+  supervisorOrigin: string,
+  pathname: string,
+): Promise<ActionResult> {
   try {
-    const res = await fetch(`${SUPERVISOR_ORIGIN}${pathname}`, {
+    const res = await fetch(`${supervisorOrigin}${pathname}`, {
       method: "POST",
       signal: AbortSignal.timeout(30_000),
     });
@@ -341,236 +318,4 @@ async function supervisorAction(pathname: string): Promise<ActionResult> {
 function json(res: http.ServerResponse, payload: unknown, status = 200): void {
   res.writeHead(status, { "Content-Type": "application/json" });
   res.end(JSON.stringify(payload));
-}
-
-class StandaloneManager {
-  private readonly processes = new Map<string, StandaloneProcessState>();
-  private readonly logs: LogEntry[] = [];
-  private readonly logSubscribers = new Set<(entry: LogEntry) => void>();
-  private logId = LOCAL_LOG_ID_START;
-
-  constructor(configs: StandaloneProcessConfig[]) {
-    for (const config of configs) this.add(config);
-  }
-
-  has(name: string): boolean {
-    return this.processes.has(name);
-  }
-
-  apply(name: string, action: ProcessAction, appActive: boolean): ActionResult {
-    if (appActive && action === "start") {
-      return {
-        ok: false,
-        error: "stop app mode before starting standalone processes",
-      };
-    }
-    if (action === "start") return this.start(name);
-    if (action === "stop") return this.stop(name);
-    return this.restart(name, appActive);
-  }
-
-  status(appActive: boolean): ProcessInfo[] {
-    return [...this.processes.values()].map((process) => {
-      const info: ProcessInfo = {
-        name: process.config.name,
-        label: process.config.label,
-        managed: true,
-        status: process.status,
-        group: "standalone",
-        blocked_by:
-          appActive && process.status !== "running" ? ["kaguya_app"] : [],
-        pid: process.child?.pid,
-        exit_code: process.exitCode,
-      };
-      if (process.startedAt && process.child) {
-        info.uptime_secs = Math.floor((Date.now() - process.startedAt) / 1000);
-      }
-      return info;
-    });
-  }
-
-  runningNames(): string[] {
-    return [...this.processes.values()]
-      .filter((process) => process.child !== null)
-      .map((process) => process.config.name);
-  }
-
-  streamLogs(res: http.ServerResponse): void {
-    res.writeHead(200, {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
-      Connection: "keep-alive",
-    });
-
-    for (const entry of this.logs.slice(-200)) {
-      res.write(`data: ${JSON.stringify(entry)}\n\n`);
-    }
-
-    const subscriber = (entry: LogEntry) => {
-      res.write(`data: ${JSON.stringify(entry)}\n\n`);
-    };
-    this.logSubscribers.add(subscriber);
-    res.on("close", () => this.logSubscribers.delete(subscriber));
-  }
-
-  shutdown(): void {
-    for (const state of this.processes.values()) {
-      if (state.child) this.stopChild(state.child, true);
-    }
-  }
-
-  private add(config: StandaloneProcessConfig): void {
-    this.processes.set(config.name, {
-      config,
-      child: null,
-      status: "stopped",
-      startedAt: null,
-      exitCode: null,
-      stopping: false,
-    });
-  }
-
-  private start(name: string): ActionResult {
-    const state = this.processes.get(name);
-    if (!state) return { ok: false, error: `unknown process: ${name}` };
-    if (state.child) return { ok: false, error: `${name} already running` };
-
-    state.status = "starting";
-    state.startedAt = Date.now();
-    state.exitCode = null;
-    state.stopping = false;
-
-    const child = spawn(state.config.command, {
-      cwd: state.config.cwd,
-      env: state.config.env,
-      shell: process.platform === "win32" ? true : "/bin/bash",
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    });
-    state.child = child;
-    state.status = "running";
-
-    this.pushLog(name, "stdout", `[supervisor] started PID ${child.pid}`);
-    if (child.stdout) {
-      attachLineSplitter(child.stdout, (line) =>
-        this.pushLog(name, "stdout", line),
-      );
-    }
-    if (child.stderr) {
-      attachLineSplitter(child.stderr, (line) =>
-        this.pushLog(name, "stderr", line),
-      );
-    }
-
-    child.on("exit", (code, signal) => {
-      state.child = null;
-      state.exitCode = code;
-      state.status = state.stopping || code === 0 ? "stopped" : "errored";
-      state.stopping = false;
-      this.pushLog(name, "stderr", `[supervisor] exited code=${code} signal=${signal}`);
-    });
-    child.on("error", (err) => {
-      state.child = null;
-      state.status = "errored";
-      state.stopping = false;
-      this.pushLog(name, "stderr", `[supervisor] spawn error: ${err.message}`);
-    });
-
-    return { ok: true };
-  }
-
-  private stop(name: string): ActionResult {
-    const state = this.processes.get(name);
-    if (!state) return { ok: false, error: `unknown process: ${name}` };
-    if (!state.child) return { ok: true };
-    state.stopping = true;
-    this.pushLog(name, "stdout", "[supervisor] stopping process");
-    this.stopChild(state.child);
-    return { ok: true };
-  }
-
-  private restart(name: string, appActive: boolean): ActionResult {
-    const state = this.processes.get(name);
-    if (!state) return { ok: false, error: `unknown process: ${name}` };
-    if (!state.child) return this.apply(name, "start", appActive);
-    state.stopping = true;
-    const child = state.child;
-    child.once("exit", () => setTimeout(() => this.start(name), 200));
-    this.stopChild(child);
-    return { ok: true };
-  }
-
-  private stopChild(child: ChildProcess, sync = false): void {
-    if (process.platform === "win32" && child.pid !== undefined) {
-      const args = ["/PID", String(child.pid), "/T", "/F"];
-      if (sync) {
-        spawnSync("taskkill", args, {
-          stdio: "ignore",
-          windowsHide: true,
-        });
-        return;
-      }
-      spawn("taskkill", args, {
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      return;
-    }
-    child.kill("SIGTERM");
-  }
-
-  private pushLog(
-    source: string,
-    stream: "stdout" | "stderr",
-    line: string,
-  ): void {
-    const cleaned = line.replace(ANSI_RE, "");
-    if (!cleaned.trim() || isTransientStatusLine(cleaned)) return;
-
-    const entry: LogEntry = {
-      id: this.logId++,
-      timestamp: new Date().toISOString(),
-      source: normalizeLogSource(source),
-      stream,
-      line: cleaned,
-    };
-    this.logs.push(entry);
-    if (this.logs.length > MAX_LOG_ENTRIES) {
-      this.logs.splice(0, this.logs.length - MAX_LOG_ENTRIES);
-    }
-    for (const subscriber of this.logSubscribers) {
-      subscriber(entry);
-    }
-  }
-}
-
-function attachLineSplitter(
-  stream: NodeJS.ReadableStream,
-  onLine: (line: string) => void,
-): void {
-  let buffer = "";
-  stream.setEncoding("utf-8");
-  stream.on("data", (chunk: string | Buffer) => {
-    buffer += typeof chunk === "string" ? chunk : chunk.toString("utf-8");
-    const parts = buffer.split(/\r\n|\r|\n/);
-    buffer = parts.pop() ?? "";
-    for (const part of parts) {
-      if (part.length > 0) onLine(part);
-    }
-  });
-  stream.on("end", () => {
-    if (buffer.length > 0) onLine(buffer);
-    buffer = "";
-  });
-}
-
-function isTransientStatusLine(line: string): boolean {
-  const trimmed = line.trim();
-  return SPINNER_RE.test(trimmed) || VOICE_STATUS_SPINNER_RE.test(trimmed);
-}
-
-function normalizeLogSource(source: string): string {
-  if (source === "gateway_standalone") return "gateway";
-  if (source === "voice_stack_standalone") return "talker";
-  return source;
 }

@@ -1,13 +1,29 @@
 """main.py — Starts Listener gRPC server + Talker gRPC server in same asyncio loop."""
 
+import argparse
 import asyncio
 import logging
+from collections.abc import Sequence
 
 import grpc
 
 from proto import kaguya_pb2_grpc
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="talker",
+        description="Kaguya voice process (Talker + Listener gRPC and audio ingress).",
+    )
+    parser.add_argument(
+        "--startup-config",
+        required=True,
+        metavar="<path|->",
+        help="Path to versioned VoiceStartupConfig JSON, or '-' to read from stdin.",
+    )
+    return parser.parse_args(list(argv) if argv is not None else None)
 
 
 def _bind_or_raise(server: grpc.aio.Server, addr: str, name: str) -> int:
@@ -27,18 +43,19 @@ def _bind_or_raise(server: grpc.aio.Server, addr: str, name: str) -> int:
     return port
 
 
-async def main() -> None:
+async def main(argv: Sequence[str] | None = None) -> None:
     from binding import InstanceSessionBinding, validate_identifiers
-    from config import TalkerConfig
+    from config import TalkerConfig, load_startup_config
 
-    config = TalkerConfig()
+    args = _parse_args(argv)
+    startup = load_startup_config(args.startup_config)
     binding = InstanceSessionBinding(
-        *validate_identifiers(config.instance_id, config.session_id)
+        *validate_identifiers(startup.scope.instance_id, startup.scope.session_id)
     )
+    config = TalkerConfig.from_startup_config(startup)
 
-    # Validate deployment scope before importing CUDA/TTS dependencies, creating
-    # clients, or binding any listeners. Direct startup has the same contract as
-    # managed startup: both KAGUYA_INSTANCE_ID and KAGUYA_SESSION_ID are required.
+    # Validate startup config and deployment scope before importing CUDA/TTS
+    # dependencies, creating clients, or binding any listeners.
     from server import TalkerServiceServicer
     from voice.listener import Listener, ListenerServiceImpl
     from voice.speaker import Speaker

@@ -59,8 +59,10 @@ configuration; `app.rs` realizes it and injects the resulting capability handles
 `app.rs` consumes the configuration system rather than owning its parsing,
 persistence, or configuration-management APIs.
 
-Supervisor URL precedence is resolved by `SupervisorConfig::resolved_url()` in
-`config.rs`, called after validated runtime-root/profile and Gateway settings selection.
+Supervisor URL, bind addresses, and peer endpoints arrive in the versioned
+`GatewayStartupConfig` (`--startup-config <path|->`) resolved once by
+`kaguya-supervisor`; `gateway.toml` holds only Gateway's component settings
+(`[init_templates]`, `[files]`, `[history]`, `[silence]`, `[rag]`).
 Client construction and connection/fallback handling remain in `app.rs`.
 
 The responsibilities of `app.rs` are to:
@@ -670,19 +672,23 @@ carry no scope. Supervisor receives its scope at construction, reports it on
 `/api/sandbox/status` for Gateway's fatal startup comparison, and checks the
 scalar ID fields of each sandbox and telemetry HTTP request. The Rust
 components form one Cargo workspace (`gateway`, `supervisor`, `protocol`) with a
-single lockfile; the source-shared deployment resolver remains until R1d.
+single lockfile. `kaguya-supervisor` is the single deployment resolver; it
+reads `kaguya.runtime.toml` once, pins the resolved snapshot for its lifetime,
+and passes versioned `schema_version = 1` startup JSON to managed services via
+`--startup-config -` over `stdin` (or via a file path produced by
+`kaguya-supervisor resolve-plan --service <name>` for direct launches).
 
-Supervisor and Gateway resolve the selected manifest before runtime assembly.
-The launcher supplies validated IDs to voice; direct voice startup requires
-both environment selectors too. Voice validates them before loading inference
-dependencies or opening ports and shares an immutable `InstanceSessionBinding`
-across Talker, Listener gRPC, and audio ingress. No lazy first-caller binding or
+Gateway and voice validate their own startup payloads before loading runtime
+dependencies, acquiring `InstanceLease`, or opening ports. Managed launches
+strip inherited `KAGUYA_*` environment variables, and Talker disables `.env`
+autoload. Voice shares an immutable `InstanceSessionBinding` across Talker,
+Listener gRPC, and audio ingress. No lazy first-caller binding or
 instance/session-level multiplexing is implemented. No physical HostId is
 introduced.
-Configuration containing shell launch instructions is trusted executable
-input. R1d completes broader endpoint/environment/reader consistency and
-structured launch descriptors; validation currently covers the implemented
-selection/settings/identity subset without acquiring runtime resources.
+Configuration containing structured launch descriptors is trusted executable
+input; `kaguya-supervisor validate-config`, `show-config`, and `resolve-plan`
+share deployment resolution without launching processes or writing instance
+data.
 
 ### 16.1 Process Layout
 
@@ -745,7 +751,7 @@ an existing feature.
 ## 18. Open Questions (Gateway-Relevant)
 
 - **Durable history follow-ups:** Automatic LLM summarization and resumable context branches beyond R1c's `compaction_summary` projection.
-- **Broader configuration:** R1d endpoint/proxy reconciliation, complete readers, environment/credential precedence, application-data paths, diagnostics, and explicit structured launch descriptors.
+- **Platform path mode:** `[paths] mode = "platform"` OS-standard application-data directories remain deferred to R8 (R1d implements `PathMode::Portable` only and fails closed on `"platform"`).
 - **Policy and task lifecycle:** Precedence, grant scope/revocation, approval timeout/disconnect behavior, task transitions and restart/cancellation semantics.
 - **Workspace and execution:** Existing workspace versus checkout/snapshot, concurrent edits, runtime path mapping, supported isolation guarantees, publication and cleanup.
 - **Provider integration:** Initial Reasoner adapters, backend session lifetime and capability contracts; illustrative provider names in §1.1 do not select them.

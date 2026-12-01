@@ -104,9 +104,9 @@ Then trigger a sandbox execution through the Supervisor control plane:
 ```powershell
 $base = "http://127.0.0.1:3001"
 $runtimeConfig = (Resolve-Path config/kaguya.local.toml).Path
-$deployment = cargo run --quiet --manifest-path gateway/Cargo.toml -- `
+$deployment = cargo run --quiet --manifest-path supervisor/Cargo.toml -- `
   show-config --runtime-config $runtimeConfig | ConvertFrom-Json
-if ($LASTEXITCODE -ne 0) { throw "Gateway deployment validation failed" }
+if ($LASTEXITCODE -ne 0) { throw "Supervisor deployment validation failed" }
 $instanceId = $deployment.instance.instance_id
 $sessionId = $deployment.instance.default_session_id
 $acquireBody = @{

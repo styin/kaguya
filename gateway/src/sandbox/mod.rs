@@ -295,6 +295,7 @@ mod tests {
                 config: RuntimeConfig {
                     profile: Some("test".into()),
                     supervisor_addr: "127.0.0.1:0".into(),
+                    llm: None,
                     sandbox: SandboxConfig::default(),
                     processes: BTreeMap::new(),
                 },

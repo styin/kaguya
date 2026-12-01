@@ -35,8 +35,7 @@ def validate_identifiers(
             raise ValueError("invalid identifiers")
     except (ValueError, AttributeError, TypeError) as exc:
         raise ValueError(
-            "KAGUYA_INSTANCE_ID and KAGUYA_SESSION_ID must be canonical, "
-            "non-nil, distinct UUIDs"
+            "instance_id and session_id must be canonical, non-nil, distinct UUIDs"
         ) from exc
     return instance_id, session_id
 

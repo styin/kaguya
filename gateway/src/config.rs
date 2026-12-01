@@ -1,202 +1,51 @@
-//! Gateway-local configuration.
+//! Gateway-local configuration and launcher startup payload (`schema_version = 1`).
 //!
-//! [`GatewayConfig`] is loaded from the selected deployment's settings file and covers server addresses,
-//! persona file paths, history depth, silence timer tuning, RAG settings, and
-//! the runtime topology projection from that same selected deployment.
+//! [`GatewayConfig`] owns Gateway's component settings (`[init_templates]`, `[files]`,
+//! `[history]`, `[silence]`, `[rag]`). Deployment resolution, topology, binds,
+//! and endpoints arrive via [`GatewayStartupConfig`] (`--startup-config <path|->`).
 
-use serde::Deserialize;
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io::Read as _;
+use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use kaguya_protocol::session_scope::SessionScope;
+use serde::{Deserialize, Serialize};
+
+pub const STARTUP_CONFIG_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayConfig {
-    pub server: ServerConfig,
+    pub init_templates: InitTemplatesConfig,
     pub files: FilesConfig,
     pub history: HistoryConfig,
     pub silence: SilenceConfig,
     #[serde(default)]
     pub rag: RagConfig,
-    #[serde(default)]
-    pub supervisor: SupervisorConfig,
-    #[serde(skip)]
-    pub runtime: RuntimeConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct ServerConfig {
-    pub ws_addr: String,
-    pub grpc_addr: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedClientsConfig {
-    pub talker_addr: String,
-    pub reasoner_addr: String,
-    pub listener_grpc_addr: String,
-    pub listener_audio_addr: String,
-}
-
-impl Default for ResolvedClientsConfig {
-    fn default() -> Self {
-        Self {
-            talker_addr: "http://127.0.0.1:50053".into(),
-            reasoner_addr: "http://127.0.0.1:50054".into(),
-            listener_grpc_addr: "http://127.0.0.1:50055".into(),
-            listener_audio_addr: "127.0.0.1:50056".into(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Criticality {
-    Required,
-    DegradedUsable,
-    Optional,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum LaunchMode {
-    Eager,
-    OnDemand,
-    External,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
-pub struct RuntimeConfig {
-    pub profile: Option<String>,
-    #[serde(default)]
-    pub runtimes: BTreeMap<String, RuntimeSpec>,
-}
-
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-struct RuntimeTopologyFile {
-    pub profile: Option<String>,
-    #[serde(default)]
-    pub processes: BTreeMap<String, RuntimeSpec>,
-    #[serde(default)]
-    pub profiles: BTreeMap<String, RuntimeProfile>,
-}
-
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-struct RuntimeProfile {
-    #[serde(default)]
-    pub processes: BTreeMap<String, RuntimeSpec>,
-}
-
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-pub struct RuntimeSpec {
-    #[serde(default = "default_enabled")]
-    pub enabled: bool,
-    #[serde(default)]
-    pub launch: Option<LaunchMode>,
-    #[serde(default)]
-    pub criticality: Option<Criticality>,
-    #[serde(default)]
-    pub endpoints: BTreeMap<String, String>,
-    #[serde(default)]
-    pub bind: BTreeMap<String, String>,
-    #[serde(default)]
-    pub provides: Vec<String>,
-    #[serde(default)]
-    pub capabilities: BTreeMap<String, CapabilitySpec>,
-}
-
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-pub struct CapabilitySpec {
-    #[serde(default = "default_enabled")]
-    pub enabled: bool,
-    #[serde(default)]
-    pub criticality: Option<Criticality>,
-}
-
-fn default_enabled() -> bool {
-    true
-}
-
-impl RuntimeConfig {
-    pub fn load_topology_selected(
-        path: impl AsRef<std::path::Path>,
-        profile: Option<String>,
-    ) -> anyhow::Result<Self> {
-        let content = std::fs::read_to_string(path)?;
-        let topology = toml::from_str::<RuntimeTopologyFile>(&content)
-            .map_err(|error| crate::deployment::toml_error("runtime topology", &content, &error))?;
-        Self::from_topology(topology, profile)
-    }
-
-    fn from_topology(
-        topology: RuntimeTopologyFile,
-        profile_override: Option<String>,
-    ) -> anyhow::Result<Self> {
-        let selected_profile = profile_override.or(topology.profile.clone());
-        let processes = if let Some(profile) = selected_profile.as_deref() {
-            match topology.profiles.get(profile) {
-                Some(profile_config) => profile_config.processes.clone(),
-                None => anyhow::bail!("runtime profile '{profile}' is not defined"),
-            }
-        } else {
-            if !topology.profiles.is_empty() {
-                anyhow::bail!("runtime profile must be selected when named profiles are defined");
-            }
-            topology.processes
-        };
-        validate_runtime_topology(&processes)?;
-        Ok(Self {
-            profile: selected_profile,
-            runtimes: processes,
-        })
-    }
-
-    pub fn endpoint(&self, runtime_id: &str, endpoint_name: &str) -> Option<&str> {
-        self.runtimes
-            .get(runtime_id)
-            .filter(|runtime| runtime.enabled)
-            .and_then(|runtime| runtime.endpoints.get(endpoint_name))
-            .map(String::as_str)
-    }
-
-    pub fn capability_enabled(&self, runtime_id: &str, capability: &str) -> bool {
-        let Some(runtime) = self.runtimes.get(runtime_id) else {
-            return true;
-        };
-        if !runtime.enabled {
-            return false;
-        }
-        runtime
-            .capabilities
-            .get(capability)
-            .map(|capability| capability.enabled)
-            .unwrap_or(true)
-    }
-
-    pub fn runtime_expected(&self, runtime_id: &str) -> bool {
-        self.runtimes
-            .get(runtime_id)
-            .map(|runtime| {
-                runtime.enabled
-                    && runtime.launch != Some(LaunchMode::External)
-                    && runtime.criticality != Some(Criticality::Optional)
-            })
-            .unwrap_or(false)
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct FilesConfig {
+#[serde(deny_unknown_fields)]
+pub struct InitTemplatesConfig {
     pub soul_path: PathBuf,
     pub identity_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilesConfig {
     pub workspace_root: PathBuf,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HistoryConfig {
     pub max_recent_messages: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SilenceConfig {
     pub soft_prompt_secs: u64,
     pub follow_up_secs: u64,
@@ -259,117 +108,14 @@ impl Default for RagConfig {
     }
 }
 
-impl GatewayConfig {
-    pub fn load(path: impl AsRef<std::path::Path>) -> anyhow::Result<Self> {
-        let path = crate::deployment::resolve_path(&std::env::current_dir()?, path.as_ref())?;
-        let content = std::fs::read_to_string(&path)?;
-        let mut config = toml::from_str::<Self>(&content).map_err(|error| {
-            crate::deployment::toml_error(
-                format_args!("Gateway settings {}", path.display()),
-                &content,
-                &error,
-            )
-        })?;
-        anyhow::ensure!(
-            config.rag.rrf_k.is_finite() && config.rag.rrf_k > 0.0,
-            "rag.rrf_k must be finite and positive"
-        );
-        let base = path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("Gateway settings file has no parent"))?;
-        config.files.soul_path = crate::deployment::resolve_path(base, &config.files.soul_path)?;
-        config.files.identity_path =
-            crate::deployment::resolve_path(base, &config.files.identity_path)?;
-        config.files.workspace_root =
-            crate::deployment::resolve_path(base, &config.files.workspace_root)?;
-        Ok(config)
-    }
-
-    pub fn load_selected(
-        selection: &crate::deployment::DeploymentSelection,
-    ) -> anyhow::Result<Self> {
-        let mut config = Self::load(&selection.gateway_settings)?;
-        config.runtime = RuntimeConfig::load_topology_selected(
-            &selection.runtime_config,
-            selection.profile.clone(),
-        )?;
-        Ok(config)
-    }
-
-    pub fn resolved_clients(&self) -> ResolvedClientsConfig {
-        let mut clients = ResolvedClientsConfig::default();
-        if let Some(addr) = self.runtime.endpoint("voice_stack", "talker_grpc") {
-            clients.talker_addr = addr.to_string();
-        }
-        if let Some(addr) = self.runtime.endpoint("reasoner", "grpc") {
-            clients.reasoner_addr = addr.to_string();
-        }
-        if let Some(addr) = self.runtime.endpoint("voice_stack", "listener_grpc") {
-            clients.listener_grpc_addr = addr.to_string();
-        }
-        if let Some(addr) = self.runtime.endpoint("voice_stack", "listener_audio") {
-            clients.listener_audio_addr = addr.to_string();
-        }
-        clients
-    }
-
-    pub fn listener_enabled(&self) -> bool {
-        self.runtime.capability_enabled("voice_stack", "listener")
-    }
-}
-
-fn validate_runtime_topology(processes: &BTreeMap<String, RuntimeSpec>) -> anyhow::Result<()> {
-    for (process_id, process) in processes {
-        for (endpoint_name, bind_addr) in &process.bind {
-            let Some(connect_addr) = process.endpoints.get(endpoint_name) else {
-                continue;
-            };
-            let Some(bind_port) = endpoint_port(bind_addr) else {
-                anyhow::bail!(
-                    "runtime process '{process_id}' bind.{endpoint_name} has no explicit port"
-                );
-            };
-            let Some(connect_port) = endpoint_port(connect_addr) else {
-                anyhow::bail!(
-                    "runtime process '{process_id}' endpoints.{endpoint_name} has no explicit port"
-                );
-            };
-            if bind_port != connect_port {
-                anyhow::bail!(
-                    "runtime process '{process_id}' bind/endpoints port mismatch for '{endpoint_name}'"
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-fn endpoint_port(addr: &str) -> Option<String> {
-    let after_scheme = addr.split_once("://").map_or(addr, |(_, rest)| rest);
-    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
-    let authority = authority.rsplit('@').next().unwrap_or(authority);
-    if let Some(rest) = authority.strip_prefix('[') {
-        return rest
-            .split_once("]:")
-            .map(|(_, port)| port.trim().to_string())
-            .filter(|port| !port.is_empty());
-    }
-    authority
-        .rsplit_once(':')
-        .map(|(_, port)| port.trim().to_string())
-        .filter(|port| !port.is_empty())
-}
-
 impl Default for GatewayConfig {
     fn default() -> Self {
         Self {
-            server: ServerConfig {
-                ws_addr: "127.0.0.1:8080".into(),
-                grpc_addr: "0.0.0.0:50051".into(),
-            },
-            files: FilesConfig {
+            init_templates: InitTemplatesConfig {
                 soul_path: "config/SOUL.md".into(),
                 identity_path: "config/IDENTITY.md".into(),
+            },
+            files: FilesConfig {
                 workspace_root: ".".into(),
             },
             history: HistoryConfig {
@@ -382,35 +128,216 @@ impl Default for GatewayConfig {
                 enabled: true,
             },
             rag: RagConfig::default(),
-            supervisor: SupervisorConfig::default(),
-            runtime: RuntimeConfig::default(),
         }
     }
 }
 
-// ── Supervisor control plane ─────────────────────────────
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct SupervisorConfig {
-    #[serde(default = "default_supervisor_url")]
-    pub url: String,
-}
-
-impl SupervisorConfig {
-    pub fn resolved_url(&self) -> String {
-        std::env::var("KAGUYA_SUPERVISOR_URL").unwrap_or_else(|_| self.url.clone())
+impl GatewayConfig {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = resolve_path(&std::env::current_dir()?, path.as_ref())?;
+        let content = std::fs::read_to_string(&path)
+            .with_context(|| format!("cannot read Gateway settings {}", path.display()))?;
+        let mut config = toml::from_str::<Self>(&content).map_err(|error| {
+            toml_error(
+                format_args!("Gateway settings {}", path.display()),
+                &content,
+                &error,
+            )
+        })?;
+        anyhow::ensure!(
+            config.rag.rrf_k.is_finite() && config.rag.rrf_k > 0.0,
+            "rag.rrf_k must be finite and positive"
+        );
+        let base = path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("Gateway settings file has no parent"))?;
+        config.init_templates.soul_path = resolve_path(base, &config.init_templates.soul_path)?;
+        config.init_templates.identity_path =
+            resolve_path(base, &config.init_templates.identity_path)?;
+        config.files.workspace_root = resolve_path(base, &config.files.workspace_root)?;
+        Ok(config)
     }
 }
 
-fn default_supervisor_url() -> String {
-    "http://127.0.0.1:3001".into()
+// ── Launcher Startup Payload Contract (schema_version = 1) ─────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StartupScope {
+    pub instance_id: String,
+    pub session_id: String,
 }
 
-impl Default for SupervisorConfig {
-    fn default() -> Self {
-        Self {
-            url: default_supervisor_url(),
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayBindConfig {
+    pub ws_addr: String,
+    pub grpc_addr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayEndpointsConfig {
+    pub supervisor_url: String,
+    pub talker_addr: String,
+    pub listener_grpc_addr: String,
+    pub listener_audio_addr: String,
+    pub reasoner_addr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayCapabilitiesConfig {
+    pub listener_enabled: bool,
+    pub talker_expected: bool,
+    pub reasoner_expected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayStartupConfig {
+    pub schema_version: u32,
+    pub scope: StartupScope,
+    pub manifest_path: PathBuf,
+    pub settings_path: PathBuf,
+    pub bind: GatewayBindConfig,
+    pub endpoints: GatewayEndpointsConfig,
+    pub capabilities: GatewayCapabilitiesConfig,
+}
+
+impl GatewayStartupConfig {
+    pub fn load_from_arg(arg: &str) -> Result<Self> {
+        let content = if arg == "-" {
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .context("failed reading --startup-config from stdin")?;
+            buf
+        } else {
+            let path = resolve_path(&std::env::current_dir()?, Path::new(arg))?;
+            std::fs::read_to_string(&path).with_context(|| {
+                format!("failed reading --startup-config file {}", path.display())
+            })?
+        };
+        Self::parse_json(&content)
+    }
+
+    pub fn parse_json(json: &str) -> Result<Self> {
+        let parsed: Self = serde_json::from_str(json)
+            .map_err(|err| anyhow::anyhow!("invalid Gateway startup config JSON: {err}"))?;
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
+    pub fn validate(&self) -> Result<SessionScope> {
+        if self.schema_version != STARTUP_CONFIG_SCHEMA_VERSION {
+            bail!(
+                "unsupported Gateway startup config schema_version {} (expected {STARTUP_CONFIG_SCHEMA_VERSION})",
+                self.schema_version
+            );
         }
+        let scope = SessionScope::parse(&self.scope.instance_id, &self.scope.session_id)?;
+        validate_normalized_abs_path(&self.manifest_path, "manifest_path")?;
+        validate_normalized_abs_path(&self.settings_path, "settings_path")?;
+        self.bind
+            .ws_addr
+            .parse::<SocketAddr>()
+            .context("startup config bind.ws_addr must be a valid socket address")?;
+        self.bind
+            .grpc_addr
+            .parse::<SocketAddr>()
+            .context("startup config bind.grpc_addr must be a valid socket address")?;
+        for (name, value) in [
+            ("supervisor_url", &self.endpoints.supervisor_url),
+            ("talker_addr", &self.endpoints.talker_addr),
+            ("listener_grpc_addr", &self.endpoints.listener_grpc_addr),
+            ("listener_audio_addr", &self.endpoints.listener_audio_addr),
+            ("reasoner_addr", &self.endpoints.reasoner_addr),
+        ] {
+            if value.trim().is_empty() {
+                bail!("startup config endpoints.{name} must not be empty");
+            }
+        }
+        Ok(scope)
+    }
+}
+
+/// Resolve declared paths without creating them; drive-relative Windows paths are rejected.
+pub fn resolve_path(base: &Path, declared: &Path) -> Result<PathBuf> {
+    if declared.as_os_str().is_empty() {
+        bail!("configured path must not be empty");
+    }
+    if !declared.is_absolute()
+        && (declared.has_root()
+            || declared
+                .components()
+                .any(|c| matches!(c, Component::Prefix(_))))
+    {
+        bail!("path must be absolute or relative to its documented configuration base");
+    }
+    let joined = if declared.is_absolute() {
+        declared.to_path_buf()
+    } else {
+        base.join(declared)
+    };
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normalized.file_name().is_none() {
+                    bail!("path escapes its filesystem root");
+                }
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    Ok(normalized)
+}
+
+fn validate_normalized_abs_path(path: &Path, label: &str) -> Result<()> {
+    if !path.is_absolute() {
+        bail!("startup config {label} must be absolute");
+    }
+    let has_dot_component = path.components().any(|c| match c {
+        Component::CurDir | Component::ParentDir => true,
+        Component::Normal(seg) => seg == "." || seg == "..",
+        _ => false,
+    });
+    let has_raw_dot_segment = path.to_str().is_some_and(|raw| {
+        raw.split(|ch| ch == '/' || (cfg!(windows) && ch == '\\'))
+            .any(|seg| seg == "." || seg == "..")
+    });
+    if has_dot_component || has_raw_dot_segment {
+        bail!("startup config {label} must be normalized without '.' or '..' components");
+    }
+    Ok(())
+}
+
+/// Describe a TOML error by location and kind without echoing configured values.
+pub fn toml_error(
+    what: impl std::fmt::Display,
+    content: &str,
+    error: &toml::de::Error,
+) -> anyhow::Error {
+    let first_line = error.message().lines().next().unwrap_or_default();
+    let reason = if ["unknown field", "missing field", "duplicate key"]
+        .iter()
+        .any(|prefix| first_line.starts_with(prefix))
+    {
+        first_line
+    } else {
+        "invalid value or syntax"
+    };
+    match error.span() {
+        Some(span) => {
+            let before = content.get(..span.start).unwrap_or(content);
+            let line = before.matches('\n').count() + 1;
+            let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+            anyhow::anyhow!("invalid {what}: {reason} at line {line}, column {column}")
+        }
+        None => anyhow::anyhow!("invalid {what}: {reason}"),
     }
 }
 
@@ -419,62 +346,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_clients_resolve_without_runtime_config() {
-        let config = GatewayConfig::default();
-        let clients = config.resolved_clients();
-
-        assert_eq!(clients.talker_addr, "http://127.0.0.1:50053");
-        assert_eq!(clients.reasoner_addr, "http://127.0.0.1:50054");
-        assert_eq!(clients.listener_grpc_addr, "http://127.0.0.1:50055");
-        assert_eq!(clients.listener_audio_addr, "127.0.0.1:50056");
-        assert!(config.listener_enabled());
-    }
-
-    #[test]
-    fn runtime_endpoints_override_default_clients() {
+    fn gateway_component_settings_parse_and_reject_removed_sections() {
         let toml = r#"
-
-            [processes.voice_stack]
-            enabled = true
-            criticality = "required"
-            provides = ["talker", "listener"]
-
-            [processes.voice_stack.endpoints]
-            talker_grpc = "http://runtime-talker"
-            listener_grpc = "http://runtime-listener"
-            listener_audio = "runtime-audio:1"
-
-            [processes.reasoner]
-            enabled = true
-            criticality = "degraded_usable"
-
-            [processes.reasoner.endpoints]
-            grpc = "http://runtime-reasoner"
-        "#;
-
-        let topology = toml::from_str::<RuntimeTopologyFile>(toml).unwrap();
-        let config = GatewayConfig {
-            runtime: RuntimeConfig::from_topology(topology, None).unwrap(),
-            ..GatewayConfig::default()
-        };
-        let clients = config.resolved_clients();
-
-        assert_eq!(clients.talker_addr, "http://runtime-talker");
-        assert_eq!(clients.reasoner_addr, "http://runtime-reasoner");
-        assert_eq!(clients.listener_grpc_addr, "http://runtime-listener");
-        assert_eq!(clients.listener_audio_addr, "runtime-audio:1");
-    }
-
-    #[test]
-    fn gateway_component_settings_parse() {
-        let toml = r#"
-            [server]
-            ws_addr = "127.0.0.1:8080"
-            grpc_addr = "0.0.0.0:50051"
-
-            [files]
+            [init_templates]
             soul_path = "SOUL.md"
             identity_path = "IDENTITY.md"
+
+            [files]
             workspace_root = "."
 
             [history]
@@ -487,106 +365,97 @@ mod tests {
         "#;
 
         let config: GatewayConfig = toml::from_str(toml).expect("config should parse");
+        assert_eq!(config.history.max_recent_messages, 50);
 
-        assert_eq!(
-            config.resolved_clients().talker_addr,
-            "http://127.0.0.1:50053"
-        );
+        for bad in [
+            format!("{toml}\n[server]\nws_addr = '127.0.0.1:8080'\ngrpc_addr = '0.0.0.0:50051'\n"),
+            format!("{toml}\n[supervisor]\nurl = 'http://127.0.0.1:3001'\n"),
+            format!("{toml}\n[files]\nworkspace_root = '.'\nsoul_path = 'SOUL.md'\n"),
+            format!("{toml}\n[rag]\ntop_k = 5\nextra = true\n"),
+        ] {
+            assert!(toml::from_str::<GatewayConfig>(&bad).is_err());
+        }
     }
 
     #[test]
-    fn disabled_listener_capability_is_not_part_of_runtime_profile() {
-        let mut config = GatewayConfig::default();
-        let mut voice_stack = RuntimeSpec {
-            enabled: true,
-            launch: None,
-            criticality: None,
-            endpoints: BTreeMap::new(),
-            bind: BTreeMap::new(),
-            provides: vec!["talker".into(), "listener".into()],
-            capabilities: BTreeMap::new(),
-        };
-        voice_stack.capabilities.insert(
-            "listener".into(),
-            CapabilitySpec {
-                enabled: false,
-                criticality: Some(Criticality::Optional),
+    fn startup_config_validates_schema_version_scope_and_unknown_fields() {
+        let base_dir = std::env::temp_dir().canonicalize().unwrap();
+        let valid = GatewayStartupConfig {
+            schema_version: 1,
+            scope: StartupScope {
+                instance_id: uuid::Uuid::new_v4().to_string(),
+                session_id: uuid::Uuid::new_v4().to_string(),
             },
-        );
-        config
-            .runtime
-            .runtimes
-            .insert("voice_stack".into(), voice_stack);
+            manifest_path: base_dir.join("instances/id/instance.toml"),
+            settings_path: base_dir.join("gateway.toml"),
+            bind: GatewayBindConfig {
+                ws_addr: "127.0.0.1:8080".into(),
+                grpc_addr: "0.0.0.0:50051".into(),
+            },
+            endpoints: GatewayEndpointsConfig {
+                supervisor_url: "http://127.0.0.1:3001".into(),
+                talker_addr: "http://127.0.0.1:50053".into(),
+                listener_grpc_addr: "http://127.0.0.1:50055".into(),
+                listener_audio_addr: "127.0.0.1:50056".into(),
+                reasoner_addr: "http://127.0.0.1:50054".into(),
+            },
+            capabilities: GatewayCapabilitiesConfig {
+                listener_enabled: true,
+                talker_expected: true,
+                reasoner_expected: false,
+            },
+        };
+        let encoded = serde_json::to_string(&valid).unwrap();
+        GatewayStartupConfig::parse_json(&encoded).unwrap();
 
-        assert!(!config.listener_enabled());
+        let mut bad_version = valid.clone();
+        bad_version.schema_version = 2;
+        assert!(bad_version.validate().is_err());
+
+        let mut bad_extra: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        bad_extra["extra"] = serde_json::json!(true);
+        assert!(GatewayStartupConfig::parse_json(&bad_extra.to_string()).is_err());
+
+        let non_verbatim = std::env::temp_dir();
+        for unnormalized in [
+            PathBuf::from(format!(
+                "{}/instances/../id/instance.toml",
+                base_dir.display()
+            )),
+            PathBuf::from(format!(
+                "{}/instances/./id/instance.toml",
+                base_dir.display()
+            )),
+            PathBuf::from(format!(
+                "{}/instances/../id/instance.toml",
+                non_verbatim.display()
+            )),
+            PathBuf::from(format!(
+                "{}/instances/./id/instance.toml",
+                non_verbatim.display()
+            )),
+        ] {
+            let mut bad_manifest = valid.clone();
+            bad_manifest.manifest_path = unnormalized;
+            assert!(
+                bad_manifest.validate().is_err(),
+                "expected rejection for {:?}",
+                bad_manifest.manifest_path
+            );
+        }
+
+        let mut bad_settings = valid.clone();
+        bad_settings.settings_path =
+            PathBuf::from(format!("{}/sub/../gateway.toml", base_dir.display()));
+        assert!(bad_settings.validate().is_err());
     }
 
     #[test]
-    fn runtime_expected_follows_enabled_and_optional_criticality() {
-        let toml = r#"
-            [runtimes.voice_stack]
-            enabled = true
-            criticality = "required"
-
-            [runtimes.reasoner]
-            enabled = true
-            criticality = "optional"
-        "#;
-
-        let runtime: RuntimeConfig = toml::from_str(toml).expect("runtime config should parse");
-
-        assert!(runtime.runtime_expected("voice_stack"));
-        assert!(!runtime.runtime_expected("reasoner"));
-        assert!(!runtime.runtime_expected("missing"));
-    }
-
-    #[test]
-    fn runtime_topology_selects_named_profile() {
-        let toml = r#"
-            profile = "app"
-
-            [profiles.app.processes.voice_stack]
-            enabled = true
-            launch = "eager"
-            criticality = "required"
-
-            [profiles.app.processes.voice_stack.endpoints]
-            talker_grpc = "http://managed-talker"
-
-            [profiles.dev_standalone.processes.voice_stack]
-            enabled = true
-            launch = "external"
-            criticality = "degraded_usable"
-
-            [profiles.dev_standalone.processes.voice_stack.endpoints]
-            talker_grpc = "http://standalone-talker"
-        "#;
-        let topology = toml::from_str::<RuntimeTopologyFile>(toml).expect("topology parses");
-        let runtime = RuntimeConfig::from_topology(topology, Some("dev_standalone".to_string()))
-            .expect("profile resolves");
-
-        assert_eq!(runtime.profile.as_deref(), Some("dev_standalone"));
-        assert_eq!(
-            runtime.endpoint("voice_stack", "talker_grpc"),
-            Some("http://standalone-talker")
-        );
-        assert!(!runtime.runtime_expected("voice_stack"));
-    }
-
-    #[test]
-    fn runtime_topology_rejects_bind_endpoint_port_mismatch() {
-        let toml = r#"
-            [processes.voice_stack]
-
-            [processes.voice_stack.bind]
-            talker_grpc = "0.0.0.0:50054"
-
-            [processes.voice_stack.endpoints]
-            talker_grpc = "http://127.0.0.1:50053"
-        "#;
-        let topology = toml::from_str::<RuntimeTopologyFile>(toml).expect("topology parses");
-        let err = RuntimeConfig::from_topology(topology, None).expect_err("mismatch should fail");
-
-        assert!(err.to_string().contains("port mismatch"));
+    fn checked_in_gateway_toml_parses_strictly() {
+        let gateway_toml = Path::new(env!("CARGO_MANIFEST_DIR")).join("gateway.toml");
+        let cfg = GatewayConfig::load(&gateway_toml).unwrap();
+        assert!(cfg.init_templates.soul_path.is_file());
+        assert!(cfg.init_templates.identity_path.is_file());
+        assert!(cfg.files.workspace_root.is_dir());
     }
 }

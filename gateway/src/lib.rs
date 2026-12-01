@@ -15,7 +15,7 @@
 //! - [`lifecycle`] — Task supervision, connection readiness, and reconnect policies.
 //! - [`services`] — Inbound gRPC/WebSocket servers the Gateway exposes.
 //! - [`storage`] — Shared SQLite schema initializer, prefixed UUIDv7 IDs, and event store.
-//! - [`config`] — Gateway-local and runtime topology configuration.
+//! - [`config`] — Gateway-local configuration and launcher startup payload.
 //! - [`instance`] — Durable instance identity, data paths, and lifecycle.
 //! - [`rag`] — Retrieval-augmented generation (embedding, retrieval, memory store).
 //! - [`sandbox`] — Client for the Supervisor-owned `sandbox_exec` provider.
@@ -24,8 +24,6 @@
 pub mod app;
 pub mod capabilities;
 pub mod config;
-#[path = "../../shared/deployment.rs"]
-pub mod deployment;
 pub mod instance;
 pub mod lifecycle;
 pub mod rag;

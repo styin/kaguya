@@ -1,17 +1,20 @@
-# Instance lifecycle and deployment selection (R1a)
+# Instance lifecycle and deployment selection (R1a, reconciled for R1d)
 
-The runtime TOML is the deployment entry point. It selects component settings,
-an explicit portable data root, and one instance-local manifest. Gateway owns
-instance creation, forking, persona initialization, and active data leases.
-Supervisor manages processes and sandbox allocations. R1a supports one active
-session per instance; history remains in memory until R1c.
+The runtime TOML is the deployment entry point. `kaguya-supervisor` is the single
+resolver authority for deployment selection, profile resolution, path resolution,
+capability flags, and coordinated endpoints. It passes explicit versioned startup
+payloads (`schema_version = 1`) to Gateway and Talker via `--startup-config <path|->`
+and keeps `init-instance` and `fork-instance` instance writes inside Gateway behind
+Supervisor wrappers. R1a supports one active session per instance; durable SQLite
+history landed in R1c.
 
 ## Deployment selection
 
-All Rust entry points and Console's development launcher use this precedence:
+`kaguya-supervisor` applies this selection precedence (`resolve-plan`, `validate-config`,
+`show-config`, `init-instance`, `fork-instance`, and `run`):
 
 1. `--runtime-config PATH` / `--profile NAME`.
-2. `KAGUYA_RUNTIME_CONFIG` / `KAGUYA_RUNTIME_PROFILE`.
+2. `KAGUYA_RUNTIME_CONFIG` / `KAGUYA_RUNTIME_PROFILE` (matched case-insensitively on Windows).
 3. Runtime-file discovery / the selected runtime file's `profile`.
 
 Discovery checks `config/kaguya.runtime.toml`, then
@@ -35,35 +38,38 @@ portable_root = "../gateway/data"
 [instance]
 # Set after explicit initialization:
 # manifest = "instances/<InstanceId>/instance.toml"
+
+[llm]
+base_url = "http://localhost:1234"
+health_path = "/v1/models"
 ```
 
 `gateway_settings` and `portable_root` resolve relative to the runtime file;
 absolute values are also supported. `instance.manifest` must be relative to
-the portable root, select `instances/<InstanceId>/instance.toml`, and contain
+the data root, select `instances/<InstanceId>/instance.toml`, and contain
 no parent traversal. The directory component must be a canonical non-nil UUID,
 and loading the manifest requires it to equal the declared `instance_id`.
-Gateway persona templates and file-tool workspace
-paths resolve relative to the selected Gateway settings file.
+Gateway initialization templates (`[init_templates]`) and `[files].workspace_root`
+resolve relative to the selected Gateway settings file.
 
-`shared/deployment.rs` is the narrow shared Rust selection/path resolver;
-component loaders retain their typed settings and topology responsibilities.
-Application assembly receives the resolved selection and settings instead of
-discovering them. Managed children receive the absolute root/profile after
-per-process environment entries are applied and reload that selection.
-Console uses the same selected root/profile for managed and direct launch
-controls, including the standalone voice child. Before launching children it
-asks Gateway's read-only `show-config` command to resolve and validate the
-selected identity. Supervisor resolves the same manifest before launching its
-children. Both launch paths apply `KAGUYA_INSTANCE_ID` and `KAGUYA_SESSION_ID`
-after per-process environment entries, so a child cannot override the selected
-pair. Direct voice debugging requires those same two variables explicitly.
-A deployment file is assumed
-stable during startup; this is not an immutable configuration snapshot.
+`supervisor/src/deployment.rs` and `supervisor/src/config.rs` own all deployment
+selection and topology validation; `shared/deployment.rs` and Console's Node
+TOML parser have been removed. Supervisor resolves the deployment once at startup
+and pins the snapshot for its lifetime so child restarts replay the same scope,
+endpoints, and startup payloads. Managed children inherit a stripped environment
+with all `KAGUYA_*` variables removed (case-insensitively on Windows), receive
+only explicit non-reserved per-process `env` entries (`String` or `{ env = "VAR_NAME" }`),
+and receive their typed JSON startup payload (`schema_version = 1`) over `stdin`
+(`--startup-config -`). Talker disables `.env` autoload. Single-service developer
+debugging passes `--startup-config <path>` generated via
+`kaguya-supervisor resolve-plan --service <gateway|voice_stack>`.
+Console consumes `kaguya-supervisor resolve-plan` for Supervisor origin, Vite proxy
+targets, and session scope, and routes per-process controls through Supervisor.
 
-Only explicit `portable` mode is implemented. Platform application-data mode
-and automatic relocation are deferred; requesting an unsupported mode fails.
+`[paths]` is modeled as a typed `PathMode` enum (`Portable { data_root }` in R1d;
+explicit `mode = "platform"` is rejected fail-closed until R8).
 Windows drive-relative/root-relative paths fail instead of depending on a
-process's current drive. An existing portable root must be a directory; a
+process's current drive. An existing data root must be a directory; a
 missing root is valid for initialization.
 
 ## One instance-local authority
@@ -96,13 +102,11 @@ content, not InstanceId. The manifest remains a storage/lifecycle concern.
 Each Rust process holds its instance/session pair as one `SessionScope` from
 the `kaguya-protocol` crate (`protocol/`), which also owns the generated
 protobuf code. It is validated once, where the pair enters the process: from
-the manifest at startup, or from a gRPC `SessionRef` or HTTP request. Inside the
+the manifest or startup config at launch, or from a gRPC `SessionRef` or HTTP request. Inside the
 process the type carries that guarantee, so components do not re-validate or
 compare copies of it. Validation requires canonical, non-nil, distinct UUIDs.
 Clients convert the scope to the generated `SessionRef` only when they write a
-wire message. The existing `shared/deployment.rs` resolver is still included
-into both crates by source path; R1d moves deployment resolution into the
-launcher.
+wire message. Deployment resolution lives exclusively in `kaguya-supervisor`.
 
 ## Explicit creation and print-only selection handoff
 
@@ -114,13 +118,15 @@ template initially has no selected instance.
 From the repository root:
 
 ```sh
-cargo run --manifest-path gateway/Cargo.toml -- init-instance --runtime-config config/kaguya.local.toml
+cargo run --manifest-path supervisor/Cargo.toml -- init-instance --runtime-config config/kaguya.local.toml
 ```
 
-Initialization requires an unselected deployment. It validates readable persona
-sources before creating directories, generates IDs and a new UUID directory,
+Initialization requires an unselected deployment. `kaguya-supervisor init-instance`
+resolves the data root and Gateway settings path and invokes
+`kaguya-gateway init-instance --data-root ... --settings ...`. Gateway validates readable
+persona sources (`[init_templates]`) before creating directories, generates IDs and a new UUID directory,
 copies persona templates, then publishes and reads back the local manifest.
-Startup creates an empty instance-owned RAG database. Initialization never
+Startup creates an empty instance-owned SQLite database (`kaguya.db`). Initialization never
 borrows or snapshots a previous database, and there is no external database
 source setting. Templates are preserved. Use `fork-instance` when an independent
 copy of a selected instance and its existing data is intended.
@@ -183,21 +189,21 @@ a process:
 
 | Where | What happens |
 | --- | --- |
-| Process startup | Gateway and Supervisor read the manifest into one `SessionScope`; voice reads `KAGUYA_INSTANCE_ID`/`KAGUYA_SESSION_ID` into its immutable `InstanceSessionBinding` |
+| Process startup | Supervisor validates the manifest into `SessionScope` and sends `schema_version = 1` startup JSON via `--startup-config -`; Gateway verifies the manifest matches the startup scope before taking `InstanceLease`, and voice reads `scope` into `InstanceSessionBinding` |
 | Messages that open a request or stream | Carry `SessionRef`: `ListenerInit`, `GenerationStart`, `PrefillRequest`, `UpdatePersonaRequest`, `ControlRequest`, `TaskRequest`, `InterruptRequest`, `TelemetrySubscribe`; plus the raw-audio header |
 | Later messages on a stream | Carry no scope; the first message set it (`BargeInSignal`, `TaskContext`) |
 | Receiving process | Checks the scope once against its configured pair before any effect |
 | Inside a process | No scope fields on internal events or calls; clients stamp the scope on what they send |
 
 Supervisor reads and validates its pair before launch, passes it to
-`SupervisorApp::new`, and serves exactly that scope. Its HTTP adapters keep
+`SupervisorApp::from_deployment`, and serves exactly that scope. Its HTTP adapters keep
 flat `instance_id` / `session_id` fields and check them in each sandbox and
 telemetry handler (`require_scope`). `/api/sandbox/status` reports the served
 pair; Gateway compares it at startup and stops on a mismatch. An unreachable
 Supervisor only disables the sandbox tool. The Python `InstanceSessionBinding`
-in `talker/binding.py` is constructed before voice services accept traffic and
+in `talker/binding.py` is constructed from `VoiceStartupConfig` before voice services accept traffic and
 is shared by Talker, Listener gRPC and audio ingress. Missing or invalid startup
-IDs stop startup; no first caller can claim a process.
+configs stop startup; no first caller can claim a process.
 
 A scope mismatch has one signal and one outcome. Voice services answer
 `FAILED_PRECONDITION`; Gateway treats it as fatal from both `UpdatePersona` and
@@ -257,45 +263,43 @@ stops the Supervisor; the Docker backend requires a running daemon.
 
 ## Read-only validation and redacted diagnostics
 
-Gateway and Supervisor support `validate-config` and `show-config`, with the
-same selection flags. Both require a selected, initialized instance; before
-initialization, use `init-instance --dry-run`. For example:
+Supervisor supports `resolve-plan`, `validate-config`, `show-config`, and
+`init-instance --dry-run` with the same selection flags. `resolve-plan`,
+`validate-config`, and `show-config` require a selected, initialized instance;
+before initialization, use `init-instance --dry-run`. For example:
 
 ```sh
-cargo run --manifest-path gateway/Cargo.toml -- init-instance --dry-run --runtime-config config/kaguya.local.toml
-cargo run --manifest-path gateway/Cargo.toml -- show-config --runtime-config config/kaguya.local.toml
+cargo run --manifest-path supervisor/Cargo.toml -- init-instance --dry-run --runtime-config config/kaguya.local.toml
+cargo run --manifest-path supervisor/Cargo.toml -- show-config --runtime-config config/kaguya.local.toml
 cargo run --manifest-path supervisor/Cargo.toml -- validate-config --runtime-config config/kaguya.local.toml
+cargo run --manifest-path supervisor/Cargo.toml -- resolve-plan --runtime-config config/kaguya.local.toml
 ```
 
-These commands, including the dry run, do not create instance/lock
+`validate-config`, `show-config`, `resolve-plan`, and `--dry-run` do not create instance/lock
 directories, acquire leases, open SQLite databases, bind ports, or launch
-processes. Gateway checks its typed settings; Supervisor checks Gateway TOML
-syntax and owns its topology validation.
+managed services (`kaguya-supervisor init-instance --dry-run` delegates read-only
+settings/template checks to `kaguya-gateway init-instance --dry-run`). Gateway also
+exposes `kaguya-gateway validate-config --startup-config <path|->` to verify its typed
+component settings and startup payload.
 
-The implemented subset reports selected root/profile, path mode, portable
-root, component file, manifest/data paths, selection provenance (only for
-settings that have a value) and applied override sources. The dry run adds
-initialization-source paths. Output uses an allowlist and omits process
-environment values and launch commands. Configuration errors give the line
+The Supervisor diagnostics output uses an allowlist and omits process
+environment values (including resolved `{ env = "VAR_NAME" }` secrets),
+launch commands, and raw endpoint URLs. Configuration errors give the line
 and column, and name the key for unknown, missing or duplicate keys; errors
 that could quote a configured value report only their kind. Endpoint errors
 name the endpoint, never its address.
-This is not deployment-wide endpoint/environment validation or proof that
-runtime resources can be acquired. R1d completes those diagnostics.
 
 Console supports `npm run dev -- --runtime-config PATH --profile NAME` and
-forwards other Vite arguments. Its selection/launch tests cover paths with
-spaces, cwd changes, authoritative child environment, profile errors, and
-nonmutating resolution. Its explicit TOML projection rejects unsupported
-multiline/array-of-table syntax; full reader consolidation remains R1d.
+forwards other Vite arguments. Its launcher invokes `kaguya-supervisor resolve-plan`
+with zero TOML parsing in Node and configures Vite proxies and Supervisor startup
+from the resolved plan.
 
-## Launch trust and remaining acceptance
+## Launch trust and launch descriptors
 
-Deployment configuration contains trusted executable instructions. Current
-`command` / `command_win32` values execute through platform shells, including
-the existing Console launcher. Editing them can change executed code. R1d
-will define structured executable/argument descriptors, explicit shell use,
-and validated startup inputs; that consolidation remains unimplemented.
+Deployment configuration contains trusted executable instructions. Processes use
+structured `[processes.<name>.command]` descriptors (`program`, `args`, `shell = false`
+by default, with optional `unix` / `windows` overrides and an explicit `shell = true`
+opt-in). Editing deployment files can change executed code.
 
 The canonical implementation plan records validation and outstanding
 macOS/deployment/live-voice acceptance. See [R1a through R1d](implementation-plan-v0.1.0.md#r1--session-identity-and-persistence)
