@@ -1071,22 +1071,39 @@ mod tests {
         // Mutate the runtime file on disk; Supervisor must still launch and restart with the pinned snapshot.
         std::fs::write(&runtime, "corrupted = true\n").unwrap();
 
-        app.start_process("gateway").await.unwrap();
-        app.restart_process("gateway").await.unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let mut pinned_count = 0;
-        while tokio::time::Instant::now() < deadline {
-            pinned_count = app
-                .logs()
-                .since(0)
-                .iter()
-                .filter(|entry| entry.line.contains("PINNED=") && entry.line.contains(&instance_id))
-                .count();
-            if pinned_count >= 2 {
-                break;
+        let wait_for_pinned = |expected: usize| {
+            let app = app.clone();
+            let instance_id = instance_id.clone();
+            async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                let mut count = 0;
+                while tokio::time::Instant::now() < deadline {
+                    count = app
+                        .logs()
+                        .since(0)
+                        .iter()
+                        .filter(|entry| {
+                            entry.line.contains("PINNED=") && entry.line.contains(&instance_id)
+                        })
+                        .count();
+                    if count >= expected {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                count
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        };
+
+        app.start_process("gateway").await.unwrap();
+        let first_count = wait_for_pinned(1).await;
+        assert!(
+            first_count >= 1,
+            "expected pinned stdin payload on initial start, saw {first_count}"
+        );
+
+        app.restart_process("gateway").await.unwrap();
+        let pinned_count = wait_for_pinned(2).await;
         let _ = app.stop_process("gateway").await;
         assert!(
             pinned_count >= 2,
