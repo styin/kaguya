@@ -115,7 +115,11 @@ pub async fn run(
                 match ctrl {
                     ControlSignal::Stop => {
                         info!("P0: STOP");
-                        let active_gen_id = session.active_generation.as_ref().map(|g| g.id.clone());
+                        // P0 STOP finalizes and cancels the active Converse stream immediately
+                        // rather than waiting on an inline BargeInAck round-trip; Talker's
+                        // stream-cancel cleanup stops local playback and inference, and
+                        // confirmed-spoken playback-boundary accounting for STOP/preemption is
+                        // deferred to R7/R8.
                         let finalized = match finalize_active_generation(
                             event_store,
                             &session,
@@ -132,9 +136,6 @@ pub async fn run(
                         };
                         if let Err(error) = event_store.interrupt_active_tasks().await {
                             error!(%error, "failed to mark active tasks interrupted in SQLite");
-                        }
-                        if let Some(ref generation_id) = active_gen_id {
-                            talker.barge_in(generation_id).await;
                         }
                         session.cancel_active_gen();
                         session.cancel_active_silence();

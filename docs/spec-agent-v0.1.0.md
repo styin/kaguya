@@ -341,7 +341,7 @@ Phase 1: sentence-level boundaries for correct TTS intonation. Phase 2: clause-l
 
 ### 3.8 Barge-In Handling (inline on Converse stream)
 
-Barge-in is delivered as an empty `BargeInSignal {}` on the active `TalkerService.Converse` bidi stream, whose scope was set by its `GenerationStart`; there is no separate `Prepare` RPC. Talker acknowledges only the first barge-in of a `Converse`; later ones are ignored. The current voice speech-start path sends it on `vad_speech_start`; text input cancels the prior Gateway dispatch token. Complete text interruption/playback accounting remains acceptance work.
+Barge-in is delivered as an empty `BargeInSignal {}` on the active `TalkerService.Converse` bidi stream, whose scope was set by its `GenerationStart`; there is no separate `Prepare` RPC. Talker acknowledges only the first barge-in of a `Converse`; later ones are ignored. The current voice speech-start path sends it on `vad_speech_start`; P0 `STOP` and P1/P3 preemption cancel the active Gateway dispatch token directly (triggering Talker stream-cancellation cleanup to stop local playback and inference without awaiting `BargeInAck`). Complete `STOP`/preemption interruption and playback-boundary accounting remains R7/R8 acceptance work.
 
 **IF the Talker is currently speaking/generating:**
 

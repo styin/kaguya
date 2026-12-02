@@ -1743,3 +1743,102 @@ async fn p3_tool_result_when_talker_not_ready_preserves_active_generation_until_
 
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn p0_stop_finalizes_active_generation_immediately_and_cancels_stream() {
+    let mut harness = PipelineHarness::start(Some(StubMode::HoldOpen {
+        reply: "First sentence before stop.",
+    }))
+    .await;
+
+    harness
+        .p1_tx
+        .send(InputEvent::TextCommand {
+            text: "My name is Sebastian tell me a long story".into(),
+            client_msg_id: Some("stop-test".into()),
+        })
+        .await
+        .unwrap();
+
+    // Wait until sentence and emotion arrive while Converse remains held open.
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(3), harness.metadata_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if matches!(ev, MetadataEvent::Emotion { .. }) {
+            break;
+        }
+    }
+
+    harness.control_tx.send(ControlSignal::Stop).await.unwrap();
+    let (gen_id, complete_outcome, complete_content, complete_emotions) =
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let ev = harness.metadata_rx.recv().await.unwrap();
+                if let MetadataEvent::ResponseComplete {
+                    generation_id,
+                    outcome,
+                    content,
+                    emotions,
+                    ..
+                } = ev
+                {
+                    return (generation_id, outcome, content, emotions);
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(complete_outcome, EventOutcome::Interrupted);
+    assert_eq!(
+        complete_content.as_deref(),
+        Some("First sentence before stop.")
+    );
+    assert_eq!(complete_emotions, vec!["joy".to_string()]);
+    assert_eq!(harness.talker.readiness(), Readiness::Ready);
+
+    // Releasing the stub stream after cancellation must not emit a second completion.
+    harness.release_complete.notify_one();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), harness.metadata_rx.recv())
+            .await
+            .is_err(),
+        "no further metadata events should arrive for a P0-stopped generation"
+    );
+
+    let conn = harness.db.connection();
+    let guard = conn.lock().await;
+    let (content, outcome, payload_json): (Option<String>, String, String) = guard
+        .query_row(
+            "SELECT content, outcome, payload_json FROM event_records WHERE id = ?1",
+            rusqlite::params![gen_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(content.as_deref(), Some("First sentence before stop."));
+    assert_eq!(outcome, EventOutcome::Interrupted.as_str());
+    let payload: serde_json::Value = serde_json::from_str(&payload_json).unwrap();
+    assert_eq!(payload["interrupt_reason"], "stop");
+    assert!(payload.get("unspoken_text").is_none());
+
+    let memory_count: i64 = guard
+        .query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        memory_count, 0,
+        "P0-stopped generations must skip RAG persistence"
+    );
+    drop(guard);
+    drop(conn);
+
+    let prompt = harness.event_store.recent_for_prompt(None).await.unwrap();
+    assert_eq!(prompt.len(), 2);
+    assert_eq!(
+        prompt[1].content,
+        "First sentence before stop. [interrupted]"
+    );
+
+    harness.shutdown().await;
+}

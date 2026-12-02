@@ -146,9 +146,9 @@ class TalkerServiceServicer(kaguya_pb2_grpc.TalkerServiceServicer):
                         return
                     stopped = active.stop_speaker_once(self._speaker)
                     if stopped is None:
-                        # One BargeInAck per Converse: a repeated barge-in
-                        # (STOP plus VAD, or several VAD starts) must not
-                        # report the same spoken text twice.
+                        # One BargeInAck per Converse: repeated barge-in signals
+                        # (e.g., several VAD starts) must not report the same
+                        # spoken text twice.
                         continue
                     logger.debug("<- BargeIn received")
                     spoken, unspoken = stopped

@@ -353,11 +353,16 @@ User-intent handler cancels silence and the prior dispatch token,
   appends user history and starts the new Converse round
 ```
 
-**Current limitation:** The P1 handler does not emit a separate inline barge-in
-action. Cancelling its dispatch token is not equivalent to proving receipt of
-a BargeInAck. R1/R7/R8 must validate text interruption, playback cancellation
-and preservation of confirmed-spoken history. The desired behavior remains
-responsive interruption with accurate history.
+**Current limitation:** P0 `STOP`, P1 text preemption, and P3 continuation
+preemption do not emit or wait on an inline `BargeInAck` round-trip. Instead,
+Gateway finalizes immediately (using any previously received VAD `BargeInAck`
+split, or otherwise falling back to accumulated generated sentence text) and
+cancels the active `Converse` stream directly, which triggers Talker's
+stream-cancellation cleanup to stop local playback and inference. Cancelling
+the dispatch token is not equivalent to proving receipt of a `BargeInAck`
+playback boundary. R7/R8 must validate `STOP`/preemption interruption, browser
+TTS playback cancellation, and preservation of confirmed-spoken history. The
+desired behavior remains responsive interruption with accurate history.
 
 ### 5.3 False Positive VAD
 
@@ -541,10 +546,11 @@ that opened its stream before forwarding the generated protobuf into the shared
 queue, and tracks active stream ownership per dispatch so an exiting stale stream
 cannot clear a newer stream's sender. Missing or mismatched per-stream envelope
 IDs degrade connection readiness. In the pipeline loop, Gateway tracks
-`SessionState::active_generation_id`, drops any `TalkerOutput` whose
-`generation_id` does not match the active generation, and emits targeted
-`BargeIn { generation_id }` signals (both on P2 speech start when active and on
-P0 `Stop`). Token streaming and audio processing remain inside the voice service;
+`SessionState::active_generation`, drops any `TalkerOutput` whose
+`generation_id` does not match the active generation, emits targeted
+`BargeIn { generation_id }` signals on P2 speech start when active, and cancels
+the active `Converse` stream directly on P0 `Stop` (deferring confirmed-spoken
+playback-boundary accounting for `Stop`/preemption to R7/R8). Token streaming and audio processing remain inside the voice service;
 scheduling and cancellation responsiveness under slow awaits remain tracked for
 R8. Raw speech audio is not a TalkerOutput protobuf payload.
 
