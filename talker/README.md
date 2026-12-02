@@ -11,8 +11,8 @@ process does not multiplex instances or sessions.
 - **binding.py** — immutable expected instance/session scope shared by Talker,
   Listener gRPC, and raw audio ingress. Validates request assertions and the
   audio connection preamble.
-- **config.py** — `TalkerConfig` (pydantic-settings, direct-run defaults,
-  `KAGUYA_*` env vars injected by launchers).
+- **config.py** — `TalkerConfig` (`pydantic.BaseModel`) and `VoiceStartupConfig`
+  (`schema_version = 1`, `--startup-config <path|->`, `.env` autoload disabled).
 - **server.py** — `TalkerServiceServicer`: bidi `Converse` for inference +
   inline barge-in, plus unary `PrefillCache` and `UpdatePersona`.
 - **voice/opus_decoder.py** — Opus → 16 kHz mono PCM (opuslib wrapper). Loads
@@ -21,8 +21,8 @@ process does not multiplex instances or sessions.
 - **voice/listener.py** — Two roles in one module:
   - `ListenerServiceImpl`: gRPC server (Gateway dials us) — yields ASR events.
   - `Listener`: owns RealtimeSTT, a raw TCP socket on `:50056` for incoming
-    audio frames, the turn detector, and the event queue feeding the gRPC.
-- **voice/turn_detector.py** — Rule-based end-of-turn detection (Phase 1; see
+    audio frames, the endpointer, and the event queue feeding the gRPC.
+- **voice/endpointing.py** — Rule-based utterance endpointing (Phase 1; see
   REF-004 for the planned Phase 2 learned model).
 - **voice/speaker.py** — Spoken text → Kokoro TTS → audio out. Barge-in
   accounting acknowledges only completed playback batches; the interrupted
@@ -131,48 +131,44 @@ uv sync --dev
 
 ## Running
 
-Supervisor and the dev console validate the selected manifest and inject its
-pair into `KAGUYA_INSTANCE_ID` and `KAGUYA_SESSION_ID`. Runtime bind settings
-come from the selected runtime configuration/profile and are also injected as
-`KAGUYA_*` environment variables.
+Supervisor resolves the deployment, validates the manifest, and passes a
+`VoiceStartupConfig` JSON payload (`schema_version = 1`) to `main.py` over
+`stdin` (`--startup-config -`) with inherited `KAGUYA_*` variables stripped and
+`.env` autoload disabled.
 
-For standalone debugging, copy the values from the same `instance.toml` that
-Gateway selects. Replace the placeholders below with its `instance_id` and
-`default_session_id`; do not generate new IDs for the voice process.
+For single-service developer debugging, export a file-backed startup payload
+from Supervisor and pass `--startup-config <path>`:
 
 ```sh
-# From talker/, macOS/Linux/WSL
-export KAGUYA_INSTANCE_ID="<instance_id>"
-export KAGUYA_SESSION_ID="<default_session_id>"
-uv run python main.py
+# From repo root, macOS/Linux/WSL
+cargo run --manifest-path supervisor/Cargo.toml -- resolve-plan --service voice_stack --runtime-config config/kaguya.local.toml > /tmp/voice.startup.json
+cd talker && uv run python main.py --startup-config /tmp/voice.startup.json
 ```
 
 ```powershell
-# From talker/, Windows
-$env:KAGUYA_INSTANCE_ID = "<instance_id>"
-$env:KAGUYA_SESSION_ID = "<default_session_id>"
-uv run python main.py
+# From repo root, Windows
+cargo run --manifest-path supervisor/Cargo.toml -- resolve-plan --service voice_stack --runtime-config config/kaguya.local.toml > $env:TEMP\voice.startup.json
+cd talker; uv run python main.py --startup-config $env:TEMP\voice.startup.json
 ```
 
-Both IDs are required canonical lowercase, non-nil, distinct UUIDs. Missing or
-invalid values fail startup before voice dependencies load, inference clients
-are created, or listeners open. There is no first-caller binding or automatic
-fallback identity. Inference-only unit tests can construct `TalkerConfig`
-without deployment IDs; starting the service cannot.
+Both scope IDs (`scope.instance_id`, `scope.session_id`) are required canonical
+lowercase, non-nil, distinct UUIDs. Missing or invalid startup payloads fail
+startup before voice dependencies load, inference clients are created, or
+listeners open. There is no first-caller binding, `.env` autoload, or ambient
+`KAGUYA_*` fallback. Inference-only unit tests can construct `TalkerConfig()`
+directly in memory; starting the service requires `--startup-config <path|->`.
 
-`config.py` defaults and `.env` remain available for direct-run settings. The
-identity variables have no default; they can also be supplied in `.env`.
-
-| Var | Default | Notes |
-| --- | --- | --- |
-| `KAGUYA_INSTANCE_ID` | **required** | Selected manifest's `instance_id` |
-| `KAGUYA_SESSION_ID` | **required** | Selected manifest's `default_session_id` |
-| `KAGUYA_LOG_LEVEL` | `INFO` | Logger level |
-| `KAGUYA_LLM_BASE_URL` | `http://localhost:1234` | OpenAI-compatible endpoint |
-| `KAGUYA_TALKER_LISTEN_ADDR` | `0.0.0.0:50053` | TalkerService gRPC bind address |
-| `KAGUYA_LISTENER_GRPC_ADDR` | `0.0.0.0:50055` | ListenerService gRPC bind address |
-| `KAGUYA_LISTENER_AUDIO_ADDR` | `0.0.0.0` | Raw TCP audio socket bind address |
-| `KAGUYA_LISTENER_AUDIO_PORT` | `50056` | Raw TCP audio socket bind port |
+| `VoiceStartupConfig` field | Purpose |
+| --- | --- |
+| `schema_version` | Must be `1` |
+| `scope.instance_id` | Selected manifest's `instance_id` |
+| `scope.session_id` | Selected manifest's `default_session_id` |
+| `bind.talker_grpc` | TalkerService gRPC bind address |
+| `bind.listener_grpc` | ListenerService gRPC bind address |
+| `bind.listener_audio_host` | Raw TCP audio socket bind host |
+| `bind.listener_audio_port` | Raw TCP audio socket bind port (`1..=65535`) |
+| `llm_base_url` | Derived from `[llm].base_url` |
+| `disable_dotenv` | Must be `true` |
 
 ### macOS port-binding gotcha
 
@@ -181,16 +177,8 @@ the default Kaguya ports live in. Outbound connections (DNS lookups,
 HuggingFace model fetches) can transiently hold ports as TIME_WAIT
 corpses; binding to `0.0.0.0:PORT` then fails with `EADDRINUSE` because
 the kernel requires the port to be free on every interface. Loopback is
-its own interface and not affected. Easiest workaround:
-
-With the required scope already exported:
-
-```sh
-KAGUYA_TALKER_LISTEN_ADDR=127.0.0.1:50053 \
-KAGUYA_LISTENER_GRPC_ADDR=127.0.0.1:50055 \
-KAGUYA_LISTENER_AUDIO_ADDR=127.0.0.1 \
-uv run python main.py
-```
+its own interface and not affected. Update `[profiles.*.processes.voice_stack.bind]`
+in your deployment TOML to `127.0.0.1` and regenerate the startup config.
 
 Phase 1 is local-only anyway. Gateway connect-side addresses live in
 `../config/kaguya.runtime.toml` under the active profile's

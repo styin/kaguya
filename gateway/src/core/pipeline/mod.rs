@@ -12,4 +12,4 @@ pub mod types;
 
 pub use executor::{ActionExecutor, PipelineComponents};
 pub use run::run;
-pub use types::{PipelineAction, SessionState};
+pub use types::{ActiveGeneration, BargeInSnapshot, PipelineAction, SessionState};

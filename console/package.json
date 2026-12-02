@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "node server/dev.mjs",
-    "test": "node --test server/runtime-selection.test.mjs server/store.test.mjs server/plugin.test.mjs",
+    "test": "node --test server/resolve-plan.test.mjs server/store.test.mjs server/plugin.test.mjs",
     "build": "tsc -b tsconfig.json tsconfig.server.json && vite build",
     "preview": "vite preview"
   },

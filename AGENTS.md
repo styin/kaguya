@@ -24,11 +24,12 @@ Project Kaguya is a voice-first AI Chief of Staff. The canonical spec and implem
 ## Architecture Invariants (Do Not Violate)
 
 - Gateway is the only component that owns or writes instance data (identity manifest, persona files, RAG database). Launchers (Supervisor, Console) read deployment configuration and may validate the selected instance read-only; Supervisor owns sandbox scratch storage. R1d moves deployment resolution into the launcher.
-- Talker Agent is fully stateless — all context arrives via gRPC from Gateway each turn.
+- Talker Agent is fully stateless — all context arrives via gRPC from Gateway each generation.
 - Audio bytes never enter protobuf serialization at 50fps. Raw bytes over Unix socket only.
 - Tokens never cross the gRPC boundary — only complete semantic units (sentences, tags).
 - Gateway does not inspect or decode audio content.
 - P0 control signals bypass the Input Stream entirely.
+- Gateway and Supervisor are separate processes and separate crates; they share only the `kaguya-protocol` wire contract (generated protobuf code and validated scope types) and never depend on each other outside tests.
 
 ## Cross-Platform Support
 
@@ -46,7 +47,7 @@ Kaguya is intended to run across multiple desktop platforms, especially Windows 
 | Talker Agent | Python (asyncio, grpcio)            |
 | Reasoner     | TypeScript (Node.js)                |
 | Toolkit      | TypeScript (Node.js)                |
-| Proto schema | Protobuf; buf lint/format, tonic-build for Rust, grpcio-tools for Python |
+| Proto schema | Protobuf; buf lint/format, tonic-build for Rust (`kaguya-protocol`), grpcio-tools for Python |
 
 ## Workflow
 

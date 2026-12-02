@@ -9,6 +9,7 @@ name = "kaguya-gateway"
 path = "src/main.rs"
 
 [dependencies]
+kaguya-protocol = { path = "../protocol" }
 tokio = { version = "1", features = ["full"] }
 tonic = "0.12"
 prost = "0.13"
@@ -22,7 +23,7 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "v7"] }
 dirs = "6"
 chrono = "0.4"
 bytes = "1"
@@ -35,9 +36,6 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "htt
 [features]
 dev-console = []
 
-[build-dependencies]
-protoc-bin-vendored = "3.2.0"
-tonic-build = "0.12"
 
 [dev-dependencies]
 kaguya-supervisor = { path = "../supervisor" }

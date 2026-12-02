@@ -97,9 +97,11 @@ class TalkerServiceStub:
     @_typing.overload
     def __new__(cls, channel: _aio.Channel) -> TalkerServiceAsyncStub: ...
     Converse: _grpc.StreamStreamMultiCallable[_kaguya_pb2.TalkerInput, _kaguya_pb2.TalkerOutput]
-    """Bidi: Gateway sends context + inline barge-in; Talker streams output"""
+    """Bidi: Gateway sends context + inline barge-in; Talker streams output.
+    At most one Converse is active at a time; a valid new Converse preempts the prior one.
+    """
     PrefillCache: _grpc.UnaryUnaryMultiCallable[_kaguya_pb2.PrefillRequest, _kaguya_pb2.PrefillAck]
-    """Between-turn operations (unary, no need for bidi)"""
+    """Between-generation operations (unary, no need for bidi)"""
     UpdatePersona: _grpc.UnaryUnaryMultiCallable[_kaguya_pb2.UpdatePersonaRequest, _kaguya_pb2.PersonaAck]
 
 @_typing.type_check_only
@@ -110,9 +112,11 @@ class TalkerServiceAsyncStub(TalkerServiceStub):
 
     def __init__(self, channel: _aio.Channel) -> None: ...
     Converse: _aio.StreamStreamMultiCallable[_kaguya_pb2.TalkerInput, _kaguya_pb2.TalkerOutput]  # type: ignore[assignment]
-    """Bidi: Gateway sends context + inline barge-in; Talker streams output"""
+    """Bidi: Gateway sends context + inline barge-in; Talker streams output.
+    At most one Converse is active at a time; a valid new Converse preempts the prior one.
+    """
     PrefillCache: _aio.UnaryUnaryMultiCallable[_kaguya_pb2.PrefillRequest, _kaguya_pb2.PrefillAck]  # type: ignore[assignment]
-    """Between-turn operations (unary, no need for bidi)"""
+    """Between-generation operations (unary, no need for bidi)"""
     UpdatePersona: _aio.UnaryUnaryMultiCallable[_kaguya_pb2.UpdatePersonaRequest, _kaguya_pb2.PersonaAck]  # type: ignore[assignment]
 
 class TalkerServiceServicer(metaclass=_abc_1.ABCMeta):
@@ -126,7 +130,9 @@ class TalkerServiceServicer(metaclass=_abc_1.ABCMeta):
         request_iterator: _MaybeAsyncIterator[_kaguya_pb2.TalkerInput],
         context: _ServicerContext,
     ) -> _typing.Union[_abc.Iterator[_kaguya_pb2.TalkerOutput], _abc.AsyncIterator[_kaguya_pb2.TalkerOutput]]:
-        """Bidi: Gateway sends context + inline barge-in; Talker streams output"""
+        """Bidi: Gateway sends context + inline barge-in; Talker streams output.
+        At most one Converse is active at a time; a valid new Converse preempts the prior one.
+        """
 
     @_abc_1.abstractmethod
     def PrefillCache(
@@ -134,7 +140,7 @@ class TalkerServiceServicer(metaclass=_abc_1.ABCMeta):
         request: _kaguya_pb2.PrefillRequest,
         context: _ServicerContext,
     ) -> _typing.Union[_kaguya_pb2.PrefillAck, _abc.Awaitable[_kaguya_pb2.PrefillAck]]:
-        """Between-turn operations (unary, no need for bidi)"""
+        """Between-generation operations (unary, no need for bidi)"""
 
     @_abc_1.abstractmethod
     def UpdatePersona(

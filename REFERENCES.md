@@ -58,7 +58,7 @@ This differs from deciding whether the user has finished an utterance (REF-004).
   configurable service settings, not evidence for Kaguya's timer values.
 
 **Kaguya inference:** Re-engagement needs user/context evaluation independently
-of turn detection. Current values and the enable switch belong in
+of utterance endpointing (external literature refers to end-of-speech detection as "turn detection"). Current values and the enable switch belong in
 [gateway.toml](gateway/gateway.toml) and [Gateway configuration](gateway/src/config.rs).
 The sources do not validate the project's short/medium/long thresholds or imply
 that an elapsed timer means the user has disengaged.
@@ -67,7 +67,7 @@ that an elapsed timer means the user has disengaged.
 
 ## REF-004 — Deciding When an Utterance Is Complete
 
-**Question:** How should end-of-turn detection combine silence and incomplete
+**Question:** How should utterance endpointing (end-of-turn detection) combine silence and incomplete
 language without prematurely answering pauses in speech?
 
 - [Levinson and Torreira (2015)](https://doi.org/10.3389/fpsyg.2015.00731)
@@ -82,8 +82,8 @@ language without prematurely answering pauses in speech?
   Provider models, deployment requirements and evaluations must be checked for
   the selected version; they do not establish Kaguya accuracy figures.
 
-**Kaguya inference:** The current [turn detector](talker/voice/turn_detector.py)
-uses configurable silence/syntax heuristics from [Talker config](talker/config.py).
+**Kaguya inference:** The current [endpointer](talker/voice/endpointing.py)
+uses configurable silence/syntax heuristics from [Talker config](talker/config.py). (Kaguya uses "endpointing" internally; external sources such as LiveKit refer to this as "turn detection".)
 An unconditional timeout can split a deliberate pause into two utterances.
 Inline barge-in can interrupt the resulting answer, but does not prove that
 history contains only played speech or repair the premature interpretation.
@@ -134,7 +134,7 @@ project-specific measurements; the paper's settings are not validated defaults.
 
 ## REF-008 — Retrieval Breadth and Context Selection
 
-**Question:** How much memory should a turn retrieve, and how much of that
+**Question:** How much memory should an input retrieve, and how much of that
 candidate set should reach the model?
 
 **References:**
@@ -158,7 +158,7 @@ relevance thresholds, reranking, and selection under a token budget. Candidate
 recall and final answer quality are separate concerns: a larger search pool need
 not become a larger prompt. Thresholds require calibration to the chosen scorer;
 a token budget bounds size but does not establish relevance. Evaluate these
-choices on conversational memories, including turns with no useful match,
+choices on conversational memories, including inputs with no useful match,
 alongside voice latency and prompt cost. Rank fusion is covered by REF-007;
 representation and compression by REF-010. Current retrieval settings live in
 [gateway/gateway.toml](gateway/gateway.toml); these sources do not validate their
@@ -222,7 +222,7 @@ indexing, retrieval, or prompt assembly? What information remains recoverable?
 
 **Relevance to Kaguya (design inference):** Distinguish retained source
 conversation, derived memories, searchable representations, and the context
-selected for one turn. Truncation discards a suffix without judging meaning;
+selected for one generation. Truncation discards a suffix without judging meaning;
 chunking preserves text across pieces but can separate its context; extractive
 selection retains chosen wording; summarization creates a compact interpretation
 that needs checking against its source. A derived memory can be concise while

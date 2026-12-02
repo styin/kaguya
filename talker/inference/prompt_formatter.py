@@ -95,35 +95,41 @@ def _assemble_prompt(
         system_sections.append("\n".join(context_lines))
 
     # 6. Memory
-    if ctx.memory_contents:
-        system_sections.append(f"Memory:\n{ctx.memory_contents.strip()}")
+    if persona.memory_md:
+        system_sections.append(f"Memory:\n{persona.memory_md.strip()}")
 
     # 7. Retrieval results
     if ctx.retrieval_results:
         retrieval_text = "Relevant context retrieved from memory:\n" + "\n".join(
-            f"  [{r.source}] {r.content}" for r in ctx.retrieval_results
+            f"  [{r.retriever}] {r.content}" for r in ctx.retrieval_results
         )
         system_sections.append(retrieval_text)
 
     parts.append(_msg("system", "\n\n".join(system_sections)))
 
     # 8. Conversation history
-    for turn in ctx.history:
-        role = _role_to_str(turn.role)
-        parts.append(_msg(role, turn.content, name=turn.name or None))
+    for msg in ctx.history:
+        role = _role_to_str(msg.role)
+        parts.append(_msg(role, msg.content, name=msg.name or None))
 
     # Render the typed trigger after the shared history snapshot.
     if start is not None:
         which = start.WhichOneof("trigger")
         if which == "tool_result":
-            result = start.tool_result
+            tool_result = start.tool_result
             parts.append(
-                _msg("tool", f"[TOOL_RESULT:{result.request_id}] {result.content}")
+                _msg(
+                    "tool",
+                    f"[TOOL_RESULT:{tool_result.request_id}] {tool_result.content}",
+                )
             )
         elif which == "reasoner_result":
-            result = start.reasoner_result
+            reasoner_result = start.reasoner_result
             parts.append(
-                _msg("tool", f"[REASONER_RESULT:{result.task_id}] {result.summary}")
+                _msg(
+                    "tool",
+                    f"[REASONER_RESULT:{reasoner_result.task_id}] {reasoner_result.summary}",
+                )
             )
         elif which == "reasoner_failure":
             failure = start.reasoner_failure
@@ -147,6 +153,8 @@ def _assemble_prompt(
             parts.append(
                 _msg("user", f"[SYSTEM: {seconds}s silence since last exchange]")
             )
+        else:
+            raise ValueError(f"Unsupported generation trigger: {which!r}")
 
     # 9. Prime assistant generation
     parts.append(f"{_IM_START}assistant\n")
@@ -165,6 +173,18 @@ _ROLE_MAP = {
     kaguya_pb2.ROLE_ASSISTANT: "assistant",
     kaguya_pb2.ROLE_TOOL: "tool",
 }
+
+VALID_ROLES = frozenset(_ROLE_MAP)
+SUPPORTED_TRIGGERS = frozenset(
+    {
+        "user_input",
+        "tool_result",
+        "reasoner_result",
+        "reasoner_progress",
+        "reasoner_failure",
+        "silence",
+    }
+)
 
 
 def _role_to_str(role: kaguya_pb2.Role.ValueType) -> str:

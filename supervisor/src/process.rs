@@ -5,41 +5,38 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use serde::Serialize;
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
+
+use crate::config::ResolvedCommand;
 
 pub const MANAGED_PROCESS_LOG_PREFIX: &str = "__KAGUYA_MANAGED_LOG__ ";
 
 #[derive(Debug, Clone)]
 pub struct ManagedProcessSpec {
     name: String,
-    command: String,
-    command_win32: Option<String>,
+    command: ResolvedCommand,
     cwd: Option<PathBuf>,
     env: BTreeMap<String, String>,
+    stdin_payload: Option<Vec<u8>>,
     restart_policy: ManagedProcessRestartPolicy,
     log_sink: Option<mpsc::UnboundedSender<ManagedProcessLogLine>>,
 }
 
 impl ManagedProcessSpec {
-    pub fn new(name: impl Into<String>, command: impl Into<String>) -> Self {
+    pub fn new(name: impl Into<String>, command: ResolvedCommand) -> Self {
         Self {
             name: name.into(),
-            command: command.into(),
-            command_win32: None,
+            command,
             cwd: None,
             env: BTreeMap::new(),
+            stdin_payload: None,
             restart_policy: ManagedProcessRestartPolicy::Never,
             log_sink: None,
         }
-    }
-
-    pub fn with_command_win32(mut self, command_win32: Option<String>) -> Self {
-        self.command_win32 = command_win32;
-        self
     }
 
     pub fn with_cwd(mut self, cwd: Option<PathBuf>) -> Self {
@@ -49,6 +46,11 @@ impl ManagedProcessSpec {
 
     pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
         self.env = env;
+        self
+    }
+
+    pub fn with_stdin_payload(mut self, stdin_payload: Option<Vec<u8>>) -> Self {
+        self.stdin_payload = stdin_payload;
         self
     }
 
@@ -71,14 +73,6 @@ impl ManagedProcessSpec {
 
     pub fn restart_policy(&self) -> ManagedProcessRestartPolicy {
         self.restart_policy
-    }
-
-    fn command_for_platform(&self) -> &str {
-        if cfg!(windows) {
-            self.command_win32.as_deref().unwrap_or(&self.command)
-        } else {
-            &self.command
-        }
     }
 }
 
@@ -243,19 +237,74 @@ struct StartedManagedProcess {
     log_tasks: Vec<JoinHandle<()>>,
 }
 
+/// Apply stripped host environment (`KAGUYA_*` removed case-insensitively) plus explicit non-reserved env.
+pub fn configure_clean_child_env(cmd: &mut Command, explicit_env: &BTreeMap<String, String>) {
+    cmd.env_clear();
+    for (key, value) in std::env::vars_os() {
+        let key_str = key.to_string_lossy();
+        if key_str.to_ascii_uppercase().starts_with("KAGUYA_") {
+            continue;
+        }
+        if explicit_env.keys().any(|explicit| {
+            if cfg!(windows) {
+                explicit.eq_ignore_ascii_case(&key_str)
+            } else {
+                explicit == key_str.as_ref()
+            }
+        }) {
+            continue;
+        }
+        cmd.env(key, value);
+    }
+    cmd.envs(explicit_env);
+}
+
+fn build_child_command(command: &ResolvedCommand) -> Command {
+    if command.shell {
+        if cfg!(windows) {
+            let mut cmd = Command::new("cmd");
+            cmd.arg("/C").arg(&command.program);
+            cmd
+        } else {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c").arg(&command.program);
+            cmd
+        }
+    } else {
+        let mut cmd = Command::new(&command.program);
+        cmd.args(&command.args);
+        cmd
+    }
+}
+
 fn spawn_managed_child(spec: &ManagedProcessSpec) -> anyhow::Result<StartedManagedProcess> {
-    let command = spec.command_for_platform();
-    let mut child_command = shell_command(command);
+    let mut child_command = build_child_command(&spec.command);
     if let Some(cwd) = &spec.cwd {
         child_command.current_dir(cwd);
     }
+    configure_clean_child_env(&mut child_command, &spec.env);
     child_command
-        .envs(&spec.env)
-        .stdin(Stdio::null())
+        .stdin(if spec.stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     let mut child = child_command.spawn()?;
+    if let Some(payload) = spec.stdin_payload.clone() {
+        if let Some(mut stdin) = child.stdin.take() {
+            let name = spec.name.clone();
+            tokio::spawn(async move {
+                if let Err(err) = stdin.write_all(&payload).await {
+                    warn!(process = %name, "failed writing startup config to child stdin: {err}");
+                }
+                let _ = stdin.shutdown().await;
+            });
+        }
+    }
+
     let mut log_tasks = Vec::new();
     if let Some(stdout) = child.stdout.take() {
         log_tasks.push(spawn_process_log_forwarder(
@@ -423,18 +472,6 @@ fn emit_managed_process_log(
     }
 }
 
-fn shell_command(command: &str) -> Command {
-    if cfg!(windows) {
-        let mut cmd = Command::new("cmd");
-        cmd.arg("/C").arg(command);
-        cmd
-    } else {
-        let mut cmd = Command::new("/bin/bash");
-        cmd.arg("-lc").arg(command);
-        cmd
-    }
-}
-
 async fn terminate_process(pid: u32) -> std::io::Result<()> {
     let pid = pid.to_string();
     if cfg!(windows) {
@@ -502,15 +539,49 @@ async fn wait_for_process_exit(
 mod tests {
     use super::*;
 
+    fn sleep_cmd(secs: u64) -> ResolvedCommand {
+        if cfg!(windows) {
+            ResolvedCommand {
+                program: "powershell".into(),
+                args: vec![
+                    "-NoProfile".into(),
+                    "-Command".into(),
+                    format!("Start-Sleep -Seconds {secs}"),
+                ],
+                shell: false,
+            }
+        } else {
+            ResolvedCommand {
+                program: "sleep".into(),
+                args: vec![secs.to_string()],
+                shell: false,
+            }
+        }
+    }
+
+    fn exit_cmd(code: i32) -> ResolvedCommand {
+        if cfg!(windows) {
+            ResolvedCommand {
+                program: "powershell".into(),
+                args: vec![
+                    "-NoProfile".into(),
+                    "-Command".into(),
+                    format!("exit {code}"),
+                ],
+                shell: false,
+            }
+        } else {
+            ResolvedCommand {
+                program: "sh".into(),
+                args: vec!["-c".into(), format!("exit {code}")],
+                shell: false,
+            }
+        }
+    }
+
     #[tokio::test]
     async fn stop_managed_process_stops_child() {
-        let command = if cfg!(windows) {
-            "powershell -NoProfile -Command Start-Sleep -Seconds 2"
-        } else {
-            "sleep 2"
-        };
-
-        let process = start_managed_process(ManagedProcessSpec::new("test-process", command))
+        let process = start_managed_process(ManagedProcessSpec::new("test-process", sleep_cmd(2)))
             .expect("process should start");
 
         stop_managed_process(process, Duration::from_millis(500)).await;
@@ -518,14 +589,8 @@ mod tests {
 
     #[tokio::test]
     async fn process_snapshot_reports_failed_exit_status() {
-        let command = if cfg!(windows) {
-            "powershell -NoProfile -Command exit 7"
-        } else {
-            "exit 7"
-        };
-
         let mut process =
-            start_managed_process(ManagedProcessSpec::new("failing-process", command))
+            start_managed_process(ManagedProcessSpec::new("failing-process", exit_cmd(7)))
                 .expect("process should start");
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -550,10 +615,7 @@ mod tests {
         stop_managed_process(process, Duration::from_millis(500)).await;
     }
 
-    /// BUG-SCOPING: On Windows, `terminate_process` uses `taskkill /F` (force kill),
-    /// making it identical to `force_kill_process`. The graceful shutdown escalation
-    /// path (terminate → wait → force_kill) has no real grace because the first
-    /// step already force-kills the process tree.
+    /// BUG-SCOPING: On Windows, `terminate_process` uses `taskkill /T` (without `/F`).
     #[cfg(windows)]
     #[tokio::test]
     async fn terminate_should_not_force_kill_on_windows() {
@@ -572,8 +634,7 @@ mod tests {
         let exited = child.try_wait().unwrap();
         assert!(
             exited.is_none(),
-            "terminate_process force-killed the process (taskkill /F); \
-             graceful termination should allow the process to shut down on its own"
+            "terminate_process force-killed the process; graceful termination should allow the process to shut down on its own"
         );
 
         let _ = child.kill().await;
@@ -583,9 +644,21 @@ mod tests {
     #[tokio::test]
     async fn restart_policy_restarts_failed_process() {
         let command = if cfg!(windows) {
-            "powershell -NoProfile -Command Start-Sleep -Milliseconds 250; exit 7"
+            ResolvedCommand {
+                program: "powershell".into(),
+                args: vec![
+                    "-NoProfile".into(),
+                    "-Command".into(),
+                    "Start-Sleep -Milliseconds 250; exit 7".into(),
+                ],
+                shell: false,
+            }
         } else {
-            "sleep 0.25; exit 7"
+            ResolvedCommand {
+                program: "sh".into(),
+                args: vec!["-c".into(), "sleep 0.25; exit 7".into()],
+                shell: false,
+            }
         };
 
         let mut process = start_managed_process(
@@ -607,5 +680,58 @@ mod tests {
         assert!(restart_count > 0);
 
         stop_managed_process(process, Duration::from_millis(500)).await;
+    }
+
+    #[tokio::test]
+    async fn child_strips_ambient_kaguya_env_and_receives_pinned_stdin_payload() {
+        std::env::set_var("KAGUYA_AMBIENT_LEAK", "must-not-reach-child");
+        let cmd = if cfg!(windows) {
+            ResolvedCommand {
+                program: "powershell".into(),
+                args: vec![
+                    "-NoProfile".into(),
+                    "-Command".into(),
+                    "$in=[Console]::In.ReadToEnd(); Write-Output \"ENV=$env:KAGUYA_AMBIENT_LEAK|EXPLICIT=$env:CUSTOM_VAR|STDIN=$in\"".into(),
+                ],
+                shell: false,
+            }
+        } else {
+            ResolvedCommand {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "in=$(cat); printf 'ENV=%s|EXPLICIT=%s|STDIN=%s' \"$KAGUYA_AMBIENT_LEAK\" \"$CUSTOM_VAR\" \"$in\"".into(),
+                ],
+                shell: false,
+            }
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let spec = ManagedProcessSpec::new("stdin-env-test", cmd)
+            .with_env(BTreeMap::from([("CUSTOM_VAR".into(), "ok".into())]))
+            .with_stdin_payload(Some(br#"{"schema_version":1}"#.to_vec()))
+            .with_log_sink(Some(tx));
+        let process = start_managed_process(spec).unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut lines = Vec::new();
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(line)) =
+                tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+            {
+                lines.push(line.line);
+                if lines.iter().any(|l| l.contains("STDIN=")) {
+                    break;
+                }
+            }
+        }
+        stop_managed_process(process, Duration::from_millis(500)).await;
+        std::env::remove_var("KAGUYA_AMBIENT_LEAK");
+
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("ENV=|EXPLICIT=ok|STDIN={\"schema_version\":1}"),
+            "got: {joined}"
+        );
+        assert!(!joined.contains("must-not-reach-child"));
     }
 }

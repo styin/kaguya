@@ -2,7 +2,7 @@
 
 Domain role: Streams token completions from the local LLM server (llama.cpp,
 LM Studio, or any OpenAI-compatible backend) and triggers KV cache prefill
-between turns.
+between generations.
 
 Uses /v1/completions with the raw chat-template prompt assembled by
 prompt_formatter.py.
@@ -104,7 +104,7 @@ class LLMClient:
     async def prefill(self, prompt: str) -> None:
         """Send a prefill-only request (n_predict=0) to warm the KV cache.
 
-        Used by PrefillCache RPC between turns. Errors are logged but not fatal
+        Used by PrefillCache RPC between generations. Errors are logged but not fatal
         — a failed prefill just means slightly higher first-token latency.
         """
         payload = {

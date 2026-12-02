@@ -21,7 +21,7 @@ export function ProcessCard({
 
   // Status semantics: running means Stop+Restart; otherwise Start only.
   const isRunning = status === "running" || status === "starting";
-  const blockedBy = info.blockedBy ?? [];
+  const blockedBy = info.blocked_by ?? [];
   const isBlocked = blockedBy.length > 0;
   const displayName = info.label || info.name;
 
@@ -45,13 +45,13 @@ export function ProcessCard({
         <span className="process-status-row">
           {isBlocked && !isRunning ? `blocked by ${blockedBy.join(", ")}` : status}
           {info.pid !== undefined && ` · pid ${info.pid}`}
-          {info.uptimeSecs !== undefined && ` · ${info.uptimeSecs}s`}
-          {info.exitCode !== undefined &&
-            info.exitCode !== null &&
-            ` · exit ${info.exitCode}`}
-          {info.restartCount !== undefined &&
-            info.restartCount > 0 &&
-            ` · restarted ${info.restartCount}`}
+          {info.uptime_secs !== undefined && ` · ${info.uptime_secs}s`}
+          {info.exit_code !== undefined &&
+            info.exit_code !== null &&
+            ` · exit ${info.exit_code}`}
+          {info.restart_count !== undefined &&
+            info.restart_count > 0 &&
+            ` · restarted ${info.restart_count}`}
         </span>
       </div>
       {/*
@@ -108,9 +108,9 @@ export function ProcessCard({
               <span className="process-child-status">
                 {child.readiness ?? child.status}
                 {child.pid !== undefined && child.pid !== null && ` · pid ${child.pid}`}
-                {child.exitCode !== undefined &&
-                  child.exitCode !== null &&
-                  ` · exit ${child.exitCode}`}
+                {child.exit_code !== undefined &&
+                  child.exit_code !== null &&
+                  ` · exit ${child.exit_code}`}
               </span>
             </div>
           ))}

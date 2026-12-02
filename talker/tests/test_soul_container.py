@@ -5,7 +5,6 @@ Organized by category so a failing test name immediately tells you
 """
 
 import re
-import uuid
 
 from inference.soul_container import (
     IdentityConfig,
@@ -181,10 +180,14 @@ class TestToolRequests:
         assert result.tool_requests[0].tool_name == "web_fetch"
         assert '"https://example.com"' in result.tool_requests[0].args_json
 
-    def test_tool_request_has_uuid(self):
-        result = process('[TOOL:test({"a": 1})]', IdentityConfig())
-        # Verify it's a valid UUID.
-        uuid.UUID(result.tool_requests[0].request_id)
+    def test_tool_and_delegate_requests_have_no_talker_minted_ids(self):
+        sentence = 'Working on it. [TOOL:test({"a": 1})] [DELEGATE:do something]'
+        first = process(sentence, IdentityConfig())
+        second = process(sentence, IdentityConfig())
+        assert not hasattr(first.tool_requests[0], "request_id")
+        assert not hasattr(first.delegate_requests[0], "task_id")
+        assert first.tool_requests == second.tool_requests
+        assert first.delegate_requests == second.delegate_requests
 
     def test_tool_args_stripped(self):
         result = process('[TOOL:foo(  {"key": "val"}  )]', IdentityConfig())
@@ -238,10 +241,6 @@ class TestDelegateRequests:
         assert result.spoken_text == "I'll look into that."
         assert len(result.delegate_requests) == 1
         assert "pipeline status" in result.delegate_requests[0].description
-
-    def test_delegate_has_uuid(self):
-        result = process("[DELEGATE:do something]", IdentityConfig())
-        uuid.UUID(result.delegate_requests[0].task_id)
 
     def test_delegate_description_stripped(self):
         result = process("[DELEGATE:  analyze the data  ]", IdentityConfig())
@@ -578,15 +577,6 @@ class TestEdgeCases:
         """Same emotion tag twice — both instances kept."""
         result = process("[EMOTION:joy] [EMOTION:joy] Yay!", IdentityConfig())
         assert result.emotions == ["joy", "joy"]
-
-    def test_uuid_uniqueness(self):
-        """Each tool/delegate gets a unique ID."""
-        result = process(
-            '[TOOL:a({"x": 1})] [TOOL:b({"y": 2})]',
-            IdentityConfig(),
-        )
-        ids = [r.request_id for r in result.tool_requests]
-        assert len(set(ids)) == 2  # all unique
 
     def test_special_chars_in_spoken_text(self):
         result = process("Cost is $100 & tax (15%).", IdentityConfig())

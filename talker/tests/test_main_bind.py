@@ -1,19 +1,34 @@
-"""P0-5: Talker startup must fail loudly on gRPC bind failure.
+"""Talker startup config, bind validation, and scope-before-import tests."""
 
-`grpc.aio.Server.add_insecure_port(addr)` returns the bound port number,
-or `0` if the bind failed. The original main.py ignored the return value
-and proceeded to log "listening" regardless — which silently hid bind
-failures (e.g. address-in-use, permission denied) and caused puzzling
-"connection refused" symptoms downstream.
-
-The fix introduces a `_bind_or_raise(server, addr, name)` helper that
-returns the port on success and raises RuntimeError on bind=0. These
-tests pin the helper's contract.
-"""
-
+import io
+import json
 from unittest.mock import MagicMock
 
 import pytest
+from pydantic import ValidationError
+
+
+def _startup_payload(
+    instance_id: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    session_id: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    schema_version: int = 1,
+    llm_base_url: str = "http://localhost:1234",
+) -> dict:
+    return {
+        "schema_version": schema_version,
+        "scope": {
+            "instance_id": instance_id,
+            "session_id": session_id,
+        },
+        "bind": {
+            "talker_grpc": "0.0.0.0:50053",
+            "listener_grpc": "0.0.0.0:50055",
+            "listener_audio_host": "0.0.0.0",
+            "listener_audio_port": 50056,
+        },
+        "llm_base_url": llm_base_url,
+        "disable_dotenv": True,
+    }
 
 
 def test_bind_or_raise_returns_port_on_success():
@@ -53,12 +68,18 @@ def test_bind_or_raise_error_includes_service_name():
 
 
 @pytest.mark.asyncio
+async def test_main_requires_startup_config_flag():
+    import main
+
+    with pytest.raises(SystemExit):
+        await main.main([])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("instance_id", "session_id"),
     [
-        (None, None),
-        ("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", None),
-        (None, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+        ("", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
         ("invalid", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
         (
             "00000000-0000-0000-0000-000000000000",
@@ -74,23 +95,18 @@ def test_bind_or_raise_error_includes_service_name():
         ),
     ],
 )
-async def test_main_rejects_missing_or_invalid_scope_before_voice_imports(
+async def test_main_rejects_invalid_scope_before_voice_imports(
     monkeypatch, tmp_path, instance_id, session_id
 ):
     import builtins
 
     import main
 
-    # Avoid a local .env influencing this standalone-startup contract.
-    monkeypatch.chdir(tmp_path)
-    for variable, value in (
-        ("KAGUYA_INSTANCE_ID", instance_id),
-        ("KAGUYA_SESSION_ID", session_id),
-    ):
-        if value is None:
-            monkeypatch.delenv(variable, raising=False)
-        else:
-            monkeypatch.setenv(variable, value)
+    cfg_path = tmp_path / "startup.json"
+    cfg_path.write_text(
+        json.dumps(_startup_payload(instance_id=instance_id, session_id=session_id)),
+        encoding="utf-8",
+    )
 
     original_import = builtins.__import__
     imported_voice = []
@@ -102,6 +118,67 @@ async def test_main_rejects_missing_or_invalid_scope_before_voice_imports(
         return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", guarded_import)
-    with pytest.raises(ValueError, match="KAGUYA_INSTANCE_ID and KAGUYA_SESSION_ID"):
-        await main.main()
+    with pytest.raises(
+        ValueError,
+        match="instance_id and session_id must be canonical, non-nil, distinct UUIDs",
+    ):
+        await main.main(["--startup-config", str(cfg_path)])
     assert imported_voice == []
+
+
+def test_startup_config_ignores_dotenv_and_env_vars_and_accepts_stdin_and_file(
+    monkeypatch, tmp_path
+):
+    from config import TalkerConfig, load_startup_config
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text(
+        "KAGUYA_LLM_BASE_URL=http://poison-dotenv:9999\n"
+        "KAGUYA_INSTANCE_ID=cccccccc-cccc-4ccc-8ccc-cccccccccccc\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("KAGUYA_LLM_BASE_URL", "http://poison-env:9999")
+    monkeypatch.setenv("KAGUYA_INSTANCE_ID", "dddddddd-dddd-4ddd-8ddd-dddddddddddd")
+
+    # In-memory default TalkerConfig ignores .env and KAGUYA_* env vars.
+    default_cfg = TalkerConfig()
+    assert default_cfg.llm_base_url == "http://localhost:1234"
+    assert default_cfg.instance_id is None
+
+    payload = _startup_payload(llm_base_url="http://127.0.0.1:4321/")
+    startup_file = tmp_path / "startup.json"
+    startup_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    from_file = TalkerConfig.from_startup_config(load_startup_config(str(startup_file)))
+    from_stdin = TalkerConfig.from_startup_config(
+        load_startup_config("-", stdin_stream=io.StringIO(json.dumps(payload)))
+    )
+    assert from_file == from_stdin
+    assert from_file.llm_base_url == "http://127.0.0.1:4321"
+    assert from_file.instance_id == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    assert from_file.listener_audio_port == 50056
+
+    bad_version = _startup_payload(schema_version=2)
+    with pytest.raises(ValidationError):
+        load_startup_config("-", stdin_stream=io.StringIO(json.dumps(bad_version)))
+
+    bad_extra = _startup_payload()
+    bad_extra["unknown"] = True
+    with pytest.raises(ValidationError):
+        load_startup_config("-", stdin_stream=io.StringIO(json.dumps(bad_extra)))
+
+
+def test_load_startup_config_reads_utf8_bytes_from_sys_stdin_buffer(monkeypatch):
+    import sys
+
+    from config import load_startup_config
+
+    payload = _startup_payload(llm_base_url="http://127.0.0.1:4321/模型")
+    utf8_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    # Wrap the UTF-8 buffer with an ASCII TextIOWrapper to simulate a narrow
+    # Windows host codepage where sys.stdin.read() would fail on UTF-8 bytes.
+    fake_stdin = io.TextIOWrapper(io.BytesIO(utf8_bytes), encoding="ascii")
+    monkeypatch.setattr(sys, "stdin", fake_stdin)
+
+    loaded = load_startup_config("-")
+    assert loaded.llm_base_url == "http://127.0.0.1:4321/模型"

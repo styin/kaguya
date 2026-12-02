@@ -1,7 +1,7 @@
-"""Tests for turn_detector.py thread safety and lifecycle correctness.
+"""Tests for endpointing.py thread safety and lifecycle correctness.
 
 Exercises the race conditions between the recorder thread (on_partial)
-and the event loop thread (on_silence_tick) that share TurnDetector state.
+and the event loop thread (on_silence_tick) that share Endpointer state.
 See REF-007 for background on the threading model.
 """
 
@@ -9,11 +9,11 @@ import threading
 import time
 
 from config import TalkerConfig
-from voice.turn_detector import TurnDetector
+from voice.endpointing import Endpointer
 
 
-def _make_detector(**overrides) -> TurnDetector:
-    return TurnDetector(TalkerConfig(**overrides))
+def _make_endpointer(**overrides) -> Endpointer:
+    return Endpointer(TalkerConfig(**overrides))
 
 
 # ──────────────────────────────────────────
@@ -23,12 +23,12 @@ def _make_detector(**overrides) -> TurnDetector:
 
 def test_concurrent_emit_only_produces_one_result():
     """Two threads race into _evaluate simultaneously. Only one should emit."""
-    td = _make_detector()
-    td.on_speech_start()
-    td._buffer = "Hello there."
-    td.on_vad_stop()
+    ep = _make_endpointer()
+    ep.on_speech_start()
+    ep._buffer = "Hello there."
+    ep.on_vad_stop()
     # Push silence past the unconditional threshold so _evaluate always emits.
-    td._vad_stop_ts = time.monotonic() - 1.0
+    ep._vad_stop_ts = time.monotonic() - 1.0
 
     results: list[str | None] = [None, None]
     barrier = threading.Barrier(2)
@@ -38,9 +38,9 @@ def test_concurrent_emit_only_produces_one_result():
         results[index] = method()
 
     t1 = threading.Thread(
-        target=race, args=(0, lambda: td.on_silence_tick(td.utterance_epoch))
+        target=race, args=(0, lambda: ep.on_silence_tick(ep.utterance_epoch))
     )
-    t2 = threading.Thread(target=race, args=(1, lambda: td.on_partial("Hello there.")))
+    t2 = threading.Thread(target=race, args=(1, lambda: ep.on_partial("Hello there.")))
     t1.start()
     t2.start()
     t1.join(timeout=2)
@@ -57,11 +57,11 @@ def test_concurrent_emit_only_produces_one_result():
 def test_concurrent_emit_stress():
     """Run the race 50 times to catch intermittent failures."""
     for _ in range(50):
-        td = _make_detector()
-        td.on_speech_start()
-        td._buffer = "Done."
-        td.on_vad_stop()
-        td._vad_stop_ts = time.monotonic() - 1.0
+        ep = _make_endpointer()
+        ep.on_speech_start()
+        ep._buffer = "Done."
+        ep.on_vad_stop()
+        ep._vad_stop_ts = time.monotonic() - 1.0
 
         results: list[str | None] = [None, None]
         barrier = threading.Barrier(2)
@@ -74,12 +74,12 @@ def test_concurrent_emit_stress():
             target=race,
             args=(
                 0,
-                lambda detector=td: detector.on_silence_tick(detector.utterance_epoch),
+                lambda detector=ep: detector.on_silence_tick(detector.utterance_epoch),
             ),
         )
         t2 = threading.Thread(
             target=race,
-            args=(1, lambda td=td: td.on_partial("Done.")),
+            args=(1, lambda ep=ep: ep.on_partial("Done.")),
         )
         t1.start()
         t2.start()
@@ -96,64 +96,64 @@ def test_concurrent_emit_stress():
 
 
 def test_utterance_epoch_increments_on_speech_start():
-    td = _make_detector()
-    assert td.utterance_epoch == 0
-    td.on_speech_start()
-    assert td.utterance_epoch == 1
-    td.on_speech_start()
-    assert td.utterance_epoch == 2
+    ep = _make_endpointer()
+    assert ep.utterance_epoch == 0
+    ep.on_speech_start()
+    assert ep.utterance_epoch == 1
+    ep.on_speech_start()
+    assert ep.utterance_epoch == 2
 
 
 def test_stale_tick_loop_exits_on_utterance_epoch_mismatch():
     """An old tick cannot emit a new utterance, even if its silence is sufficient."""
-    td = _make_detector()
+    ep = _make_endpointer()
 
     # Utterance 1
-    td.on_speech_start()
-    utterance_epoch_at_vad_stop = td.utterance_epoch  # 1
-    td._buffer = "Hello."
-    td.on_vad_stop()
+    ep.on_speech_start()
+    utterance_epoch_at_vad_stop = ep.utterance_epoch  # 1
+    ep._buffer = "Hello."
+    ep.on_vad_stop()
 
     # Utterance 2 starts before tick fires
-    td.on_speech_start()  # utterance_epoch → 2
+    ep.on_speech_start()  # utterance_epoch → 2
 
     # The old loop can race with speech start after its external epoch check.
-    # The detector must validate the epoch inside the same lock as emission.
-    td._vad_stop_ts = time.monotonic() - 1.0
-    td._buffer = "New text."
-    assert td.on_silence_tick(utterance_epoch_at_vad_stop) is None
-    assert not td.has_emitted
-    assert td.on_silence_tick(td.utterance_epoch) == "New text."
+    # The endpointer must validate the epoch inside the same lock as emission.
+    ep._vad_stop_ts = time.monotonic() - 1.0
+    ep._buffer = "New text."
+    assert ep.on_silence_tick(utterance_epoch_at_vad_stop) is None
+    assert not ep.has_emitted
+    assert ep.on_silence_tick(ep.utterance_epoch) == "New text."
 
 
 def test_rapid_vad_cycling_no_stale_state():
     """Rapid vad_start → vad_stop → vad_start cycling. No stale emissions."""
-    td = _make_detector()
+    ep = _make_endpointer()
 
     # Cycle 1: start, partial, stop
-    td.on_speech_start()
-    td.on_partial("First")
-    td.on_vad_stop()
+    ep.on_speech_start()
+    ep.on_partial("First")
+    ep.on_vad_stop()
 
     # Cycle 2: immediately start again before any tick fires
-    td.on_speech_start()
-    assert td._buffer == ""
-    assert td._vad_stop_ts is None
-    assert td._emitted is False
-    assert td.has_emitted is False
+    ep.on_speech_start()
+    assert ep._buffer == ""
+    assert ep._vad_stop_ts is None
+    assert ep._emitted is False
+    assert ep.has_emitted is False
 
     # Cycle 2: new partial
-    td.on_partial("Second utterance.")
-    assert td._buffer == "Second utterance."
+    ep.on_partial("Second utterance.")
+    assert ep._buffer == "Second utterance."
 
     # Cycle 2: vad stop + enough silence
-    td.on_vad_stop()
-    td._vad_stop_ts = time.monotonic() - 0.4  # in ambiguous zone
-    result = td.on_partial("Second utterance.")
+    ep.on_vad_stop()
+    ep._vad_stop_ts = time.monotonic() - 0.4  # in ambiguous zone
+    result = ep.on_partial("Second utterance.")
     assert result == "Second utterance."
 
     # Should not emit again
-    assert td.on_silence_tick(td.utterance_epoch) is None
+    assert ep.on_silence_tick(ep.utterance_epoch) is None
 
 
 # ──────────────────────────────────────────
@@ -162,34 +162,34 @@ def test_rapid_vad_cycling_no_stale_state():
 
 
 def test_on_partial_after_emit_is_noop():
-    td = _make_detector()
-    td.on_speech_start()
-    td._buffer = "Done."
-    td.on_vad_stop()
-    td._vad_stop_ts = time.monotonic() - 1.0
+    ep = _make_endpointer()
+    ep.on_speech_start()
+    ep._buffer = "Done."
+    ep.on_vad_stop()
+    ep._vad_stop_ts = time.monotonic() - 1.0
 
     # First call emits
-    result1 = td.on_silence_tick(td.utterance_epoch)
+    result1 = ep.on_silence_tick(ep.utterance_epoch)
     assert result1 == "Done."
-    assert td.has_emitted is True
+    assert ep.has_emitted is True
 
     # Subsequent calls are no-ops
-    assert td.on_partial("Updated text.") is None
-    assert td.on_silence_tick(td.utterance_epoch) is None
+    assert ep.on_partial("Updated text.") is None
+    assert ep.on_silence_tick(ep.utterance_epoch) is None
 
     # Buffer should NOT have been updated (check is before assignment)
-    assert td._buffer == "Done."
+    assert ep._buffer == "Done."
 
 
 def test_on_silence_tick_after_emit_is_noop():
-    td = _make_detector()
-    td.on_speech_start()
-    td.on_vad_stop()
-    td._vad_stop_ts = time.monotonic() - 0.4
+    ep = _make_endpointer()
+    ep.on_speech_start()
+    ep.on_vad_stop()
+    ep._vad_stop_ts = time.monotonic() - 0.4
 
     # Emit via on_partial
-    result = td.on_partial("Complete sentence.")
+    result = ep.on_partial("Complete sentence.")
     assert result == "Complete sentence."
 
     # Tick should be no-op
-    assert td.on_silence_tick(td.utterance_epoch) is None
+    assert ep.on_silence_tick(ep.utterance_epoch) is None
