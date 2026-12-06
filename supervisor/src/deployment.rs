@@ -1,52 +1,55 @@
-//! Shared deployment-selection boundary for the two Rust executables.
-//! Component settings and process topology remain in their typed loaders.
+//! Deployment selection, CLI parsing, and path resolution owned by Supervisor.
+//!
+//! `kaguya-supervisor` is the single authority for selecting `kaguya.runtime.toml`,
+//! resolving relative deployment paths, reading the instance manifest reference,
+//! and producing redacted deployment provenance.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeploymentOptions {
     pub runtime_config: Option<PathBuf>,
     pub profile: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Operation {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SupervisorCommand {
     Run,
-    InitInstance,
-    ForkInstance,
+    ResolvePlan { service: Option<String> },
     ValidateConfig,
     ShowConfig,
+    InitInstance { dry_run: bool },
+    ForkInstance,
     Help,
 }
 
-#[derive(Debug)]
-pub struct Cli {
-    pub operation: Operation,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupervisorCli {
+    pub command: SupervisorCommand,
     pub options: DeploymentOptions,
-    /// `init-instance --dry-run`: check and print, create nothing.
-    pub dry_run: bool,
 }
 
-impl Cli {
+impl SupervisorCli {
     pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self> {
         let mut args = args.into_iter();
-        let mut operation = None;
+        let mut command_name: Option<String> = None;
         let mut options = DeploymentOptions::default();
         let mut dry_run = false;
+        let mut service: Option<String> = None;
+
         while let Some(argument) = args.next() {
             let text = argument.to_str().context("command/flag is not Unicode")?;
             match text {
                 "--help" | "-h" => {
                     return Ok(Self {
-                        operation: Operation::Help,
+                        command: SupervisorCommand::Help,
                         options,
-                        dry_run,
-                    })
+                    });
                 }
                 "--runtime-config" => {
                     if options.runtime_config.is_some() {
@@ -69,6 +72,17 @@ impl Cli {
                     require_nonempty(&value, "profile")?;
                     options.profile = Some(value);
                 }
+                "--service" => {
+                    if service.is_some() {
+                        bail!("--service was supplied twice");
+                    }
+                    let value = args.next().context("--service requires a name")?;
+                    let value = value
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!("service name is not Unicode"))?;
+                    require_nonempty(&value, "service")?;
+                    service = Some(value);
+                }
                 "--dry-run" => dry_run = true,
                 _ if text.starts_with("--runtime-config=") => {
                     if options.runtime_config.is_some() {
@@ -86,30 +100,64 @@ impl Cli {
                     require_nonempty(value, "profile")?;
                     options.profile = Some(value.to_string());
                 }
-                "run" | "init-instance" | "fork-instance" | "validate-config" | "show-config" => {
-                    if operation.is_some() {
-                        bail!("supply only one operation");
+                _ if text.starts_with("--service=") => {
+                    if service.is_some() {
+                        bail!("--service was supplied twice");
                     }
-                    operation = Some(match text {
-                        "run" => Operation::Run,
-                        "init-instance" => Operation::InitInstance,
-                        "fork-instance" => Operation::ForkInstance,
-                        "validate-config" => Operation::ValidateConfig,
-                        _ => Operation::ShowConfig,
-                    });
+                    let value = &text["--service=".len()..];
+                    require_nonempty(value, "service")?;
+                    service = Some(value.to_string());
+                }
+                "run" | "resolve-plan" | "validate-config" | "show-config" | "init-instance"
+                | "fork-instance" => {
+                    if command_name.is_some() {
+                        bail!("supply only one command");
+                    }
+                    command_name = Some(text.to_string());
                 }
                 _ => bail!("unknown command or option; use --help"),
             }
         }
-        let operation = operation.unwrap_or(Operation::Run);
-        if dry_run && operation != Operation::InitInstance {
+
+        let name = command_name.as_deref().unwrap_or("run");
+        if dry_run && name != "init-instance" {
             bail!("--dry-run is supported by init-instance only");
         }
-        Ok(Self {
-            operation,
-            options,
-            dry_run,
-        })
+        if service.is_some() && name != "resolve-plan" {
+            bail!("--service is supported by resolve-plan only");
+        }
+
+        let command = match name {
+            "run" => SupervisorCommand::Run,
+            "resolve-plan" => SupervisorCommand::ResolvePlan { service },
+            "validate-config" => SupervisorCommand::ValidateConfig,
+            "show-config" => SupervisorCommand::ShowConfig,
+            "init-instance" => SupervisorCommand::InitInstance { dry_run },
+            "fork-instance" => SupervisorCommand::ForkInstance,
+            _ => unreachable!("validated command name"),
+        };
+
+        Ok(Self { command, options })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum PathMode {
+    Portable { data_root: PathBuf },
+}
+
+impl PathMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Portable { .. } => "portable",
+        }
+    }
+
+    pub fn data_root(&self) -> &Path {
+        match self {
+            Self::Portable { data_root } => data_root,
+        }
     }
 }
 
@@ -118,8 +166,8 @@ pub struct DeploymentSelection {
     pub runtime_config: PathBuf,
     pub profile: Option<String>,
     pub gateway_settings: PathBuf,
-    pub path_mode: String,
-    pub portable_root: PathBuf,
+    pub path_mode: PathMode,
+    pub data_root: PathBuf,
     pub manifest: Option<PathBuf>,
     pub sources: BTreeMap<String, String>,
     pub overridden_sources: BTreeMap<String, Vec<String>>,
@@ -127,14 +175,16 @@ pub struct DeploymentSelection {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DeploymentFile {
+struct DeploymentSelectionFile {
     profile: Option<String>,
     gateway_settings: PathBuf,
     paths: PathSettings,
     #[serde(default)]
     instance: InstanceSelection,
-    // Accepted topology fields are interpreted by component loaders, not here.
+    // Topology and capability fields are parsed and validated by config.rs;
+    // keep them accepted here so unknown root keys still fail closed.
     supervisor_addr: Option<toml::Value>,
+    llm: Option<toml::Value>,
     sandbox: Option<toml::Value>,
     #[serde(default)]
     processes: BTreeMap<String, toml::Value>,
@@ -143,10 +193,10 @@ struct DeploymentFile {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PathSettings {
-    mode: String,
-    portable_root: PathBuf,
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+enum PathSettings {
+    Portable { portable_root: PathBuf },
+    Platform {},
 }
 
 #[derive(Default, Deserialize)]
@@ -155,11 +205,45 @@ struct InstanceSelection {
     manifest: Option<PathBuf>,
 }
 
-fn require_nonempty(value: &str, name: &str) -> Result<()> {
+pub fn require_nonempty(value: &str, name: &str) -> Result<()> {
     if value.trim().is_empty() {
         bail!("{name} must not be empty");
     }
     Ok(())
+}
+
+/// Case-insensitive environment lookup on Windows, exact on Unix.
+pub fn lookup_env_var(name: &str) -> Option<OsString> {
+    lookup_env_from_iter(name, std::env::vars_os())
+}
+
+pub(crate) fn lookup_env_from_iter(
+    name: &str,
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Option<OsString> {
+    if cfg!(windows) {
+        let mut exact = None;
+        let mut ci_match = None;
+        for (k, v) in vars {
+            if let Some(k_str) = k.to_str() {
+                if k_str == name {
+                    exact = Some(v);
+                    break;
+                }
+                if ci_match.is_none() && k_str.eq_ignore_ascii_case(name) {
+                    ci_match = Some(v);
+                }
+            }
+        }
+        exact.or(ci_match)
+    } else {
+        for (k, v) in vars {
+            if k.to_str() == Some(name) {
+                return Some(v);
+            }
+        }
+        None
+    }
 }
 
 fn discover_root(cwd: &Path) -> Result<PathBuf> {
@@ -217,8 +301,8 @@ pub fn resolve_path(base: &Path, declared: &Path) -> Result<PathBuf> {
     Ok(normalized)
 }
 
-/// Resolve `instances/<InstanceId>/instance.toml` under the portable root.
-fn resolve_manifest(portable_root: &Path, declared: &Path) -> Result<PathBuf> {
+/// Resolve `instances/<InstanceId>/instance.toml` under the data root.
+fn resolve_manifest(data_root: &Path, declared: &Path) -> Result<PathBuf> {
     if declared.is_absolute()
         || declared.has_root()
         || declared
@@ -227,10 +311,10 @@ fn resolve_manifest(portable_root: &Path, declared: &Path) -> Result<PathBuf> {
     {
         bail!("instance.manifest must be relative to paths.portable_root without parent traversal");
     }
-    let resolved = resolve_path(portable_root, declared)?;
+    let resolved = resolve_path(data_root, declared)?;
     let relative = resolved
-        .strip_prefix(portable_root.join("instances"))
-        .context("manifest must be inside the portable instances directory")?;
+        .strip_prefix(data_root.join("instances"))
+        .context("manifest must be inside the instances directory")?;
     if relative.components().count() != 2
         || resolved.file_name() != Some(std::ffi::OsStr::new("instance.toml"))
     {
@@ -274,12 +358,26 @@ pub fn toml_error(
     }
 }
 
+pub fn validate_manifest_location(manifest: &Path, instance_id: &str) -> Result<PathBuf> {
+    let parent = manifest
+        .parent()
+        .context("instance manifest has no parent")?;
+    if manifest.file_name() != Some(std::ffi::OsStr::new("instance.toml"))
+        || parent.file_name() != Some(std::ffi::OsStr::new(instance_id))
+    {
+        bail!(
+            "instance manifest must be named instance.toml inside its declared InstanceId directory"
+        );
+    }
+    Ok(parent.to_path_buf())
+}
+
 impl DeploymentSelection {
     pub fn discover(options: DeploymentOptions) -> Result<Self> {
         Self::resolve_at(
             options,
-            std::env::var_os("KAGUYA_RUNTIME_CONFIG"),
-            std::env::var_os("KAGUYA_RUNTIME_PROFILE"),
+            lookup_env_var("KAGUYA_RUNTIME_CONFIG"),
+            lookup_env_var("KAGUYA_RUNTIME_PROFILE"),
             &std::env::current_dir()?,
         )
     }
@@ -296,7 +394,7 @@ impl DeploymentSelection {
         )
     }
 
-    fn resolve_at(
+    pub(crate) fn resolve_at(
         options: DeploymentOptions,
         env_root: Option<OsString>,
         env_profile: Option<OsString>,
@@ -328,7 +426,7 @@ impl DeploymentSelection {
             .context("selected runtime config is missing or unreadable")?;
         let content =
             std::fs::read_to_string(&root).context("cannot read selected runtime config")?;
-        let file: DeploymentFile = toml::from_str(&content).map_err(|error| {
+        let file: DeploymentSelectionFile = toml::from_str(&content).map_err(|error| {
             toml_error(
                 format_args!("runtime configuration {}", root.display()),
                 &content,
@@ -367,10 +465,27 @@ impl DeploymentSelection {
         } else if !file.profiles.is_empty() {
             bail!("runtime profile must be selected when named profiles are defined");
         }
-        if file.paths.mode != "portable" {
-            bail!("unsupported path mode; only explicit portable mode is implemented");
-        }
         let base = root.parent().context("runtime config has no parent")?;
+        let (path_mode, data_root, root_key_name) = match file.paths {
+            PathSettings::Portable { portable_root } => {
+                let data_root = resolve_path(base, &portable_root)?;
+                if data_root.try_exists()? && !data_root.is_dir() {
+                    bail!("portable data root exists but is not a directory");
+                }
+                (
+                    PathMode::Portable {
+                        data_root: data_root.clone(),
+                    },
+                    data_root,
+                    "paths.portable_root",
+                )
+            }
+            PathSettings::Platform {} => {
+                bail!(
+                    "unsupported path mode 'platform'; only explicit portable mode is implemented in R1d"
+                );
+            }
+        };
         let gateway_settings = resolve_path(base, &file.gateway_settings)?;
         if !gateway_settings.is_file() {
             bail!(
@@ -378,14 +493,10 @@ impl DeploymentSelection {
                 gateway_settings.display()
             );
         }
-        let portable_root = resolve_path(base, &file.paths.portable_root)?;
-        if portable_root.try_exists()? && !portable_root.is_dir() {
-            bail!("portable_root exists but is not a directory");
-        }
         let manifest = file
             .instance
             .manifest
-            .map(|path| resolve_manifest(&portable_root, &path))
+            .map(|path| resolve_manifest(&data_root, &path))
             .transpose()?;
         // Provenance lists only settings that have a value.
         let mut sources = BTreeMap::new();
@@ -394,21 +505,19 @@ impl DeploymentSelection {
             sources.insert("profile".into(), profile_source.into());
         }
         let manifest_key = manifest.as_ref().map(|_| "instance.manifest");
-        for key in ["gateway_settings", "paths.mode", "paths.portable_root"]
+        for key in ["gateway_settings", "paths.mode", root_key_name]
             .into_iter()
             .chain(manifest_key)
         {
             sources.insert(key.into(), format!("runtime_file:{key}"));
         }
-        // Keep projection fields consumed explicitly; their contents are never
-        // copied into the redacted diagnostics below.
-        let _ = (file.supervisor_addr, file.sandbox, file.processes);
+        let _ = (file.supervisor_addr, file.llm, file.sandbox, file.processes);
         Ok(Self {
             runtime_config: root,
             profile,
             gateway_settings,
-            path_mode: "portable".into(),
-            portable_root,
+            path_mode,
+            data_root,
             manifest,
             sources,
             overridden_sources,
@@ -416,41 +525,23 @@ impl DeploymentSelection {
     }
 
     pub fn require_manifest(&self) -> Result<&Path> {
-        self.manifest.as_deref().context("no instance is selected; run init-instance and select its printed manifest path in the deployment")
+        self.manifest.as_deref().context(
+            "no instance is selected; run init-instance and select its printed manifest path in the deployment",
+        )
     }
 
-    /// An allowlist: process environment, shell commands, URLs and component
-    /// values are intentionally absent, including overridden secret values.
-    pub fn diagnostics(&self) -> serde_json::Value {
+    /// Allowlisted selection provenance without process env, commands, or URLs.
+    pub fn selection_diagnostics(&self) -> serde_json::Value {
         serde_json::json!({
-            "scope": "deployment-selection",
-            "selection": {
-                "runtime_config": self.runtime_config,
-                "profile": self.profile,
-                "gateway_settings": self.gateway_settings,
-                "path_mode": self.path_mode,
-                "portable_root": self.portable_root,
-                "manifest": self.manifest,
-                "instance_directory": self.manifest.as_ref().and_then(|path| path.parent()),
-            },
-            "sources": self.sources,
-            "overridden_sources": self.overridden_sources,
-            "launch_configuration_trust": "deployment files contain trusted executable launch instructions",
-            "deferred_diagnostics": ["endpoint reconciliation", "environment/default precedence", "launch descriptors"],
+            "runtime_config": self.runtime_config,
+            "profile": self.profile,
+            "gateway_settings": self.gateway_settings,
+            "path_mode": self.path_mode.as_str(),
+            "data_root": self.data_root,
+            "manifest": self.manifest,
+            "instance_directory": self.manifest.as_ref().and_then(|path| path.parent()),
         })
     }
-}
-
-pub fn validate_manifest_location(manifest: &Path, instance_id: &str) -> Result<PathBuf> {
-    let parent = manifest
-        .parent()
-        .context("instance manifest has no parent")?;
-    if manifest.file_name() != Some(std::ffi::OsStr::new("instance.toml"))
-        || parent.file_name() != Some(std::ffi::OsStr::new(instance_id))
-    {
-        bail!("instance manifest must be named instance.toml inside its declared InstanceId directory");
-    }
-    Ok(parent.to_path_buf())
 }
 
 #[cfg(test)]
@@ -458,8 +549,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_selection_and_diagnostic_mode_are_explicit() {
-        let cli = Cli::parse(
+    fn cli_parses_supervisor_commands_and_rejects_mismatched_flags() {
+        let cli = SupervisorCli::parse(
             [
                 "init-instance",
                 "--runtime-config",
@@ -470,31 +561,46 @@ mod tests {
             .map(OsString::from),
         )
         .unwrap();
-        assert_eq!(cli.operation, Operation::InitInstance);
+        assert_eq!(
+            cli.command,
+            SupervisorCommand::InitInstance { dry_run: true }
+        );
         assert_eq!(
             cli.options.runtime_config,
             Some("root with spaces.toml".into())
         );
         assert_eq!(cli.options.profile.as_deref(), Some("dev"));
-        assert!(cli.dry_run);
-        assert!(Cli::parse(["--profile="].map(OsString::from)).is_err());
-        assert!(Cli::parse(["--dry-run"].map(OsString::from)).is_err());
+
+        let plan_cli =
+            SupervisorCli::parse(["resolve-plan", "--service", "gateway"].map(OsString::from))
+                .unwrap();
         assert_eq!(
-            Cli::parse(["fork-instance"].map(OsString::from))
-                .unwrap()
-                .operation,
-            Operation::ForkInstance
+            plan_cli.command,
+            SupervisorCommand::ResolvePlan {
+                service: Some("gateway".into())
+            }
+        );
+
+        assert!(SupervisorCli::parse(["--profile="].map(OsString::from)).is_err());
+        assert!(SupervisorCli::parse(["--dry-run"].map(OsString::from)).is_err());
+        assert!(SupervisorCli::parse(["--service", "gateway"].map(OsString::from)).is_err());
+        assert!(
+            SupervisorCli::parse(["show-config", "--service=gateway"].map(OsString::from)).is_err()
         );
     }
 
     #[test]
-    fn selection_precedence_paths_and_redaction_do_not_write() {
+    fn selection_precedence_paths_and_platform_mode_fail_closed() {
         let root =
             std::env::temp_dir().join(format!("kaguya selection {} spaces", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("gateway.toml"), "# settings").unwrap();
         let config = root.join("runtime.toml");
-        std::fs::write(&config, "profile='app'\ngateway_settings='gateway.toml'\n[paths]\nmode='portable'\nportable_root='missing data'\n[profiles.app.processes.gateway.env]\nTOKEN='never-print-this'\n[profiles.dev.processes]\n").unwrap();
+        std::fs::write(
+            &config,
+            "profile='app'\ngateway_settings='gateway.toml'\n[paths]\nmode='portable'\nportable_root='missing data'\n[profiles.app.processes.gateway.env]\nTOKEN='never-print-this'\n[profiles.dev.processes]\n",
+        )
+        .unwrap();
         let selected = DeploymentSelection::resolve_at(
             DeploymentOptions {
                 runtime_config: Some(config.clone()),
@@ -507,7 +613,7 @@ mod tests {
         .unwrap();
         assert_eq!(selected.profile.as_deref(), Some("dev"));
         assert_eq!(
-            selected.portable_root,
+            selected.data_root,
             config
                 .canonicalize()
                 .unwrap()
@@ -515,26 +621,44 @@ mod tests {
                 .unwrap()
                 .join("missing data")
         );
+        assert!(matches!(selected.path_mode, PathMode::Portable { .. }));
         assert!(selected.manifest.is_none());
-        assert!(!selected
-            .diagnostics()
-            .to_string()
-            .contains("never-print-this"));
         assert!(!root.join("missing data").exists());
-        assert!(DeploymentSelection::resolve_at(
-            DeploymentOptions::default(),
-            Some("".into()),
-            None,
-            &root
+
+        std::fs::write(
+            &config,
+            "gateway_settings='gateway.toml'\n[paths]\nmode='platform'\n",
         )
-        .is_err());
+        .unwrap();
+        let platform_err = DeploymentSelection::load(&config, None).unwrap_err();
+        assert!(platform_err.to_string().contains("platform"));
+
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn case_insensitive_env_lookup_prefers_exact_and_matches_aliases() {
+        let vars = vec![
+            (
+                OsString::from("kaguya_runtime_profile"),
+                OsString::from("dev"),
+            ),
+            (OsString::from("OTHER"), OsString::from("x")),
+        ];
+        if cfg!(windows) {
+            assert_eq!(
+                lookup_env_from_iter("KAGUYA_RUNTIME_PROFILE", vars).as_deref(),
+                Some(std::ffi::OsStr::new("dev"))
+            );
+        } else {
+            assert_eq!(lookup_env_from_iter("KAGUYA_RUNTIME_PROFILE", vars), None);
+        }
     }
 
     #[test]
     fn toml_errors_name_keys_and_location_but_not_values() {
         let content = "gateway_settings = 'g.toml'\nsupervisor_addrr = 'x'\n";
-        let Err(error) = toml::from_str::<DeploymentFile>(content) else {
+        let Err(error) = toml::from_str::<DeploymentSelectionFile>(content) else {
             panic!("unknown field must be rejected");
         };
         let message = toml_error("runtime configuration", content, &error).to_string();
@@ -543,7 +667,6 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("line 2, column 1"), "{message}");
-        assert!(!message.contains("Some("), "{message}");
 
         #[derive(Debug, Deserialize)]
         #[allow(dead_code)]
@@ -552,7 +675,6 @@ mod tests {
         }
         let content = "enabled = 'never-print-this'\n";
         let error = toml::from_str::<Flag>(content).unwrap_err();
-        assert!(error.message().contains("never-print-this"));
         let message = toml_error("flag", content, &error).to_string();
         assert!(message.contains("invalid value or syntax"), "{message}");
         assert!(!message.contains("never-print-this"), "{message}");

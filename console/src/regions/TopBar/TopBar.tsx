@@ -26,7 +26,9 @@ export function TopBar({
 
   const wsInCount = useMemo(() => selectWsInCount(events), [events]);
   const wsOutCount = useMemo(() => selectWsOutCount(events), [events]);
-  const session = useStore((s) => s.sessionIdentity);
+  const session = useStore((s) =>
+    s.session?.active ? s.session.identity : null,
+  );
 
   return (
     <div className="topbar">

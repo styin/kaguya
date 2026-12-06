@@ -7,5 +7,5 @@
     "allowJs": true,
     "resolveJsonModule": true
   },
-  "include": ["server/plugin.ts", "server/runtime-selection.mjs", "vite.config.ts"]
+  "include": ["server/plugin.ts", "server/resolve-plan.mjs", "vite.config.ts"]
 }

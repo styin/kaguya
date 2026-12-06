@@ -13,6 +13,7 @@ import grpc
 from proto import kaguya_pb2
 
 AUDIO_MAGIC = b"KAGUYA1"
+AUDIO_HEADER_LEN = len(AUDIO_MAGIC) + 32
 
 
 def validate_identifiers(
@@ -34,8 +35,7 @@ def validate_identifiers(
             raise ValueError("invalid identifiers")
     except (ValueError, AttributeError, TypeError) as exc:
         raise ValueError(
-            "KAGUYA_INSTANCE_ID and KAGUYA_SESSION_ID must be canonical, "
-            "non-nil, distinct UUIDs"
+            "instance_id and session_id must be canonical, non-nil, distinct UUIDs"
         ) from exc
     return instance_id, session_id
 
@@ -73,7 +73,7 @@ class InstanceSessionBinding:
             )
 
     def matches_audio_header(self, header: bytes) -> bool:
-        if len(header) != len(AUDIO_MAGIC) + 32 or not header.startswith(AUDIO_MAGIC):
+        if len(header) != AUDIO_HEADER_LEN or not header.startswith(AUDIO_MAGIC):
             return False
         instance = str(
             uuid.UUID(bytes=header[len(AUDIO_MAGIC) : len(AUDIO_MAGIC) + 16])

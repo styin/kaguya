@@ -30,7 +30,6 @@ message ChatMessage {
   Role role = 1;
   string content = 2;
   string name = 3;
-  int64 timestamp_ms = 4;
 }
 
 message ToolDefinition {
@@ -102,10 +101,11 @@ message FinalTranscript {
 // Gateway = client, Talker = server
 
 service TalkerService {
-  // Bidi: Gateway sends context + inline barge-in; Talker streams output
+  // Bidi: Gateway sends context + inline barge-in; Talker streams output.
+  // At most one Converse is active at a time; a valid new Converse preempts the prior one.
   rpc Converse(stream TalkerInput) returns (stream TalkerOutput);
 
-  // Between-turn operations (unary, no need for bidi)
+  // Between-generation operations (unary, no need for bidi)
   rpc PrefillCache(PrefillRequest) returns (PrefillAck);
   rpc UpdatePersona(UpdatePersonaRequest) returns (PersonaAck);
 }
@@ -121,13 +121,12 @@ message TalkerInput {
 // first barge-in of a Converse; later ones are ignored.
 message BargeInSignal {}
 
-// Reusable per-call context. Persona remains a change-driven UpdatePersona RPC.
+// Reusable per-call context. Persona (including memory_md) remains a change-driven UpdatePersona RPC.
 message PromptContext {
   repeated ChatMessage history = 1;
-  string memory_contents = 2;
-  repeated ToolDefinition tools = 3;
-  repeated ActiveTask active_tasks = 4;
-  repeated RetrievalResult retrieval_results = 5;
+  repeated ToolDefinition tools = 2;
+  repeated ActiveTask active_tasks = 3;
+  repeated RetrievalResult retrieval_results = 4;
 }
 
 message ActiveTask {
@@ -137,6 +136,7 @@ message ActiveTask {
 
 message GenerationStart {
   SessionRef session = 1;
+  // Opaque, non-empty generation identifier; receivers must not validate its format.
   string generation_id = 2;
   int64 timestamp_ms = 3;
   PromptContext prompt_context = 4;
@@ -175,15 +175,13 @@ message SilenceTrigger {
 
 // Retrieved memories included in the prompt snapshot.
 message RetrievalResult {
-  string id = 1;
+  string retriever = 1; // "bm25" | "vector"
   string content = 2;
-  string source = 3; // "bm25" | "vector"
-  float score = 4;
 }
 
 message TalkerOutput {
   uint32 seq = 1;
-  // Required on every output; echoes the GenerationStart accepted by this RPC.
+  // Required on every output; opaque, non-empty string echoing the accepted GenerationStart.
   string generation_id = 2;
   oneof payload {
     ResponseStarted response_started = 3;
@@ -210,14 +208,12 @@ message EmotionEvent {
 }
 
 message ToolRequest {
-  string request_id = 1;
-  string tool_name = 2;
-  string args_json = 3;
+  string tool_name = 1;
+  string args_json = 2;
 }
 
 message DelegateRequest {
-  string task_id = 1;
-  string description = 2;
+  string description = 1;
 }
 
 message ResponseComplete {

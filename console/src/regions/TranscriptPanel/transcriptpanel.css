@@ -1,6 +1,6 @@
-.turnspanel {
+.transcriptpanel {
   display: grid;
-  /* timeline (auto, content-driven) · search bar (auto) · turn rows (1fr) */
+  /* timeline (auto, content-driven) · search bar (auto) · entry rows (1fr) */
   grid-template-rows: auto auto 1fr;
   min-width: 0;
   min-height: 0;
@@ -102,7 +102,7 @@
 }
 
 /* ─── Search + summary bar ─── */
-.turns-toolbar {
+.transcript-toolbar {
   display: grid;
   grid-template-columns: auto 1fr auto auto;
   gap: 10px;
@@ -111,7 +111,7 @@
   border-bottom: 1px solid var(--hairline);
   background: var(--panel);
 }
-.turns-toolbar-label {
+.transcript-toolbar-label {
   font-family: var(--font-mono);
   font-size: 10px;
   font-weight: 600;
@@ -119,7 +119,7 @@
   text-transform: uppercase;
   color: var(--ink-3);
 }
-.turns-search {
+.transcript-search {
   height: 26px;
   padding: 2px 10px;
   font-family: var(--font-ui);
@@ -130,26 +130,26 @@
   border-radius: 6px;
   outline: none;
 }
-.turns-search:focus {
+.transcript-search:focus {
   border-color: var(--blue);
   box-shadow: 0 0 0 3px rgba(123, 146, 174, 0.15);
 }
-.turns-summary {
+.transcript-summary {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--ink-3);
   white-space: nowrap;
 }
-.turns-summary b { color: var(--ink); font-weight: 500; }
+.transcript-summary b { color: var(--ink); font-weight: 500; }
 
-/* ─── Turn rows ─── */
-.turns-list {
+/* ─── Entry rows ─── */
+.transcript-list {
   overflow-y: auto;
   display: flex;
   flex-direction: column;
 }
 
-.turn-row {
+.entry-row {
   display: grid;
   grid-template-columns: 4px 76px 1fr;
   gap: 10px;
@@ -160,10 +160,10 @@
   position: relative;
   transition: background 100ms ease, opacity 120ms ease;
 }
-.turn-row:hover { background: var(--paper-2); }
-.turn-row.selected,
-.turn-row.selected:hover { background: var(--blue-mist); }
-.turn-row.dim { opacity: 0.28; }
+.entry-row:hover { background: var(--paper-2); }
+.entry-row.selected,
+.entry-row.selected:hover { background: var(--blue-mist); }
+.entry-row.dim { opacity: 0.28; }
 
 .stripes {
   display: flex;
@@ -184,17 +184,17 @@
   animation: live-pulse 1.6s ease-in-out infinite;
 }
 
-.turn-time {
+.entry-time {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--ink-3);
   line-height: 1.4;
 }
-.turn-time .abs { color: var(--ink); font-weight: 500; }
-.turn-time .rel { font-size: 10px; }
+.entry-time .abs { color: var(--ink); font-weight: 500; }
+.entry-time .rel { font-size: 10px; }
 
-.turn-body { min-width: 0; }
-.turn-who {
+.entry-body { min-width: 0; }
+.entry-who {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -205,8 +205,8 @@
   font-weight: 600;
   margin-bottom: 4px;
 }
-.turn-who .who-name { color: var(--ink); letter-spacing: 0.05em; }
-.turn-who .turn-id {
+.entry-who .who-name { color: var(--ink); letter-spacing: 0.05em; }
+.entry-who .entry-id {
   font-family: var(--font-mono);
   font-size: 9px;
   color: var(--ink-4);
@@ -214,7 +214,7 @@
   letter-spacing: 0;
 }
 
-.turn-tags { display: inline-flex; gap: 4px; }
+.entry-tags { display: inline-flex; gap: 4px; }
 .tag {
   font-family: var(--font-mono);
   font-size: 9px;
@@ -242,22 +242,22 @@
   animation: live-pulse 1.4s ease-out infinite;
 }
 
-.turn-text {
+.entry-text {
   font-size: 13px;
   color: var(--ink);
   line-height: 1.55;
   word-break: break-word;
 }
-.turn-text.user { color: var(--ink-2); font-weight: 500; }
-.turn-text.streaming { animation: turn-text-pulse 1.6s ease-in-out infinite; }
+.entry-text.user { color: var(--ink-2); font-weight: 500; }
+.entry-text.streaming { animation: entry-text-pulse 1.6s ease-in-out infinite; }
 .ellipsis-fade { color: var(--ink-4); }
 
-@keyframes turn-text-pulse {
+@keyframes entry-text-pulse {
   0%, 100% { color: var(--ink-3); }
   50%      { color: var(--ink); }
 }
 
-.turn-meta-mini {
+.entry-meta-mini {
   margin-top: 6px;
   display: flex;
   flex-wrap: wrap;
@@ -266,4 +266,4 @@
   font-size: 10px;
   color: var(--ink-3);
 }
-.turn-meta-mini b { color: var(--ink); font-weight: 500; }
+.entry-meta-mini b { color: var(--ink); font-weight: 500; }

@@ -33,7 +33,7 @@ The voice pipeline is implemented; Reasoner adapters and system acceptance remai
 
 ### Core features
 
-- 🎤 **Voice-first**: Built around natural conversation with robust turn detection and barge-in support
+- 🎤 **Voice-first**: Built around natural conversation with robust utterance endpointing and barge-in support
 - ⚡ **Local execution**: The voice pipeline runs on your hardware
 - 🧠 **Delegation contract**: Talker emits structured delegation requests; the Reasoner service is planned
 - 🔧 **Tool integration**: Gateway file tools and Supervisor-owned execution backends; MCP is planned
@@ -115,7 +115,7 @@ For more architectural details: [`docs/spec-gateway-v0.1.0.md`](./docs/spec-gate
 
 - ✅ Shared proto schema; bidi `Converse` and Listener topology in place
 - ✅ Gateway core: event routing, RAG memory store (SQLite + FTS5 BM25), tool registry, silence timers
-- ✅ Listener: VAD + STT (faster-whisper), rule-based turn detection, raw TCP audio socket
+- ✅ Listener: VAD + STT (faster-whisper), rule-based utterance endpointing, raw TCP audio socket
 - ✅ Talker inference: prompt formatter, soul container, Kokoro TTS, sentence streaming
 - ⏳ Reasoner adapters (OpenClaw, Claude Code) and end-to-end smoke flows still in progress
 - 📋 Full implementation plan: [`docs/implementation-plan-v0.1.0.md`](./docs/implementation-plan-v0.1.0.md)
@@ -171,7 +171,7 @@ uv tool install mypy
 git clone <this-repo> kaguya && cd kaguya
 cd talker   && uv sync --dev   && cd ..
 cd console  && npm ci          && cd ..
-cd gateway  && cargo build     && cd ..
+cargo build --workspace    # Gateway, Supervisor and kaguya-protocol
 ```
 
 #### Linux / WSL
@@ -203,8 +203,8 @@ once from the repository root; persona templates are copied without modifying
 their originals, and the instance starts with an empty memory store:
 
 ```sh
-cargo run --manifest-path gateway/Cargo.toml -- init-instance --dry-run --runtime-config config/kaguya.local.toml
-cargo run --manifest-path gateway/Cargo.toml -- init-instance --runtime-config config/kaguya.local.toml
+cargo run --manifest-path supervisor/Cargo.toml -- init-instance --dry-run --runtime-config config/kaguya.local.toml
+cargo run --manifest-path supervisor/Cargo.toml -- init-instance --runtime-config config/kaguya.local.toml
 ```
 
 `--dry-run` prints the paths init would use and creates nothing.
@@ -212,14 +212,14 @@ cargo run --manifest-path gateway/Cargo.toml -- init-instance --runtime-config c
 external path. `fork-instance` is the explicit operation for copying a selected
 instance with its existing persona and RAG data under new IDs.
 
-The JSON output contains `manifest_reference`. Set that value as `[instance]
+The JSON output contains `manifest_reference`. Set that value as `[instance]`
 `manifest` in your local runtime file. `init-instance` and `fork-instance`
 print their selection handoff and never rewrite deployment configuration.
 
 Inspect the selected paths without launching processes or writing data:
 
 ```sh
-cargo run --manifest-path gateway/Cargo.toml -- show-config --runtime-config config/kaguya.local.toml
+cargo run --manifest-path supervisor/Cargo.toml -- show-config --runtime-config config/kaguya.local.toml
 ```
 
 For managed startup:
@@ -228,24 +228,24 @@ For managed startup:
 cargo run --manifest-path supervisor/Cargo.toml -- --runtime-config config/kaguya.local.toml
 ```
 
-For direct debugging, first supply the voice terminal with the pair validated
-from that same selected deployment. For example, in PowerShell from the repository root:
-
-```powershell
-$deployment = cargo run --quiet --manifest-path gateway/Cargo.toml -- show-config --runtime-config config/kaguya.local.toml | ConvertFrom-Json
-$env:KAGUYA_INSTANCE_ID = $deployment.instance.instance_id
-$env:KAGUYA_SESSION_ID = $deployment.instance.default_session_id
-```
-
-Missing or invalid IDs stop voice startup. Supervisor and Console launchers
-supply these variables automatically. Then run in separate terminals:
+For direct single-service debugging, resolve per-service startup payloads from
+that same deployment and pass them via `--startup-config <path>`:
 
 ```sh
-# Talker (in the terminal configured above)
-cd talker && uv run python main.py
+cargo run --quiet --manifest-path supervisor/Cargo.toml -- resolve-plan --service voice_stack --runtime-config config/kaguya.local.toml > voice.startup.json
+cargo run --quiet --manifest-path supervisor/Cargo.toml -- resolve-plan --service gateway --runtime-config config/kaguya.local.toml > gateway.startup.json
+```
+
+Missing or invalid startup payloads stop service startup; managed launches pipe
+this JSON over `stdin` (`--startup-config -`) automatically and strip inherited
+`KAGUYA_*` environment variables. Then run in separate terminals:
+
+```sh
+# Talker (from talker/)
+cd talker && uv run python main.py --startup-config ../voice.startup.json
 
 # Gateway (from repository root)
-cargo run --manifest-path gateway/Cargo.toml --features dev-console -- --runtime-config config/kaguya.local.toml
+cargo run --manifest-path gateway/Cargo.toml --features dev-console -- run --startup-config gateway.startup.json
 
 # Open the dev WebSocket
 echo '{"type":"text","content":"hello"}' | websocat -n1 ws://127.0.0.1:8080/ws
@@ -264,8 +264,8 @@ documented in [`docs/r1a-identity.md`](./docs/r1a-identity.md).
 
 - [x] Shared proto schema (bidi `Converse` + Listener, RAG retrieval results)
 - [x] M0: Proto generation + buf lint
-- [x] M1: Gateway core (event routing, state management, turn lifecycle, RAG memory store)
-- [x] M2: Listener (VAD, STT, turn detection, raw TCP audio socket)
+- [x] M1: Gateway core (event routing, state management, generation lifecycle, RAG memory store)
+- [x] M2: Listener (VAD, STT, utterance endpointing, raw TCP audio socket)
 - [x] M3: Talker inference (LLM, soul container, TTS, sentence streaming)
 - [ ] M4: Tools — file tools and `sandbox_exec` exist; MCP and unified policy remain planned
 - [ ] M5: Reasoner adapters (OpenClaw, Claude Code)
@@ -282,7 +282,7 @@ documented in [`docs/r1a-identity.md`](./docs/r1a-identity.md).
 - Vector embedder beyond the current optional local endpoint (cloud fallback, batched indexing)
 - QLoRA fine-tuning for more consistent persona and action tags
 - Custom TTS voice (Chatterbox or Qwen3-TTS)
-- Learned turn detection model
+- Learned endpointing model
 - Cloud fallbacks (Deepgram STT, ElevenLabs TTS)
 
 ### Phase 3: Multi-User _(future)_
@@ -303,7 +303,7 @@ documented in [`docs/r1a-identity.md`](./docs/r1a-identity.md).
 
 **gRPC with buf:** CI checks schema lint and formatting. Kaguya is unpublished; contract changes update all consumers together, without backwards-compatibility adapters or migration requirements.
 
-**Persona as files, memory as a store:** `SOUL.md` defines personality and `IDENTITY.md` defines constraints — instance-owned copies are watched and re-delivered to the Talker on edit. Long-term memory (user facts, preferences, project context) lives in a SQLite + FTS5 store under `gateway/data/instances/<InstanceId>/kaguya.db`, populated post-turn from the conversation; retrieval uses BM25 with optional vector embeddings, fused via Reciprocal Rank Fusion before being injected into the next turn's context.
+**Persona as files, memory as a store:** `SOUL.md` defines personality and `IDENTITY.md` defines constraints — instance-owned copies are watched and re-delivered to the Talker on edit. Long-term memory (user facts, preferences, project context) lives in a SQLite + FTS5 store under `gateway/data/instances/<InstanceId>/kaguya.db`, populated post-response from the conversation; retrieval uses BM25 with optional vector embeddings, fused via Reciprocal Rank Fusion before being injected into the next generation's context.
 
 For deeper architectural rationale, see the specs in [`docs/`](./docs/).
 

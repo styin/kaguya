@@ -167,14 +167,15 @@ class TalkerServiceServicer(object):
     """
 
     def Converse(self, request_iterator, context):
-        """Bidi: Gateway sends context + inline barge-in; Talker streams output
+        """Bidi: Gateway sends context + inline barge-in; Talker streams output.
+        At most one Converse is active at a time; a valid new Converse preempts the prior one.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def PrefillCache(self, request, context):
-        """Between-turn operations (unary, no need for bidi)
+        """Between-generation operations (unary, no need for bidi)
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')

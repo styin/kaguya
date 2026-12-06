@@ -26,9 +26,9 @@ use tracing::{debug, info, warn};
 
 use crate::core::types::InputEvent;
 use crate::lifecycle::{ManagedConnectionHandle, Readiness, ReconnectPolicy, TaskSpawner};
-use crate::proto;
-use crate::proto::listener_service_client::ListenerServiceClient;
-use crate::session_scope::SessionScope;
+use kaguya_protocol::proto;
+use kaguya_protocol::proto::listener_service_client::ListenerServiceClient;
+use kaguya_protocol::session_scope::SessionScope;
 
 /// Single-use gRPC + audio client for one Listener connection lifecycle.
 ///
@@ -122,10 +122,13 @@ impl ListenerClient {
                     }
                     Some(proto::listener_output::Event::FinalTranscript(t)) => {
                         debug!(text = %t.text, "Listener → P1: final_transcript");
+                        let source_timestamp_ms =
+                            (output.timestamp_ms != 0).then_some(output.timestamp_ms);
                         let _ = p1_tx
                             .send(InputEvent::FinalTranscript {
                                 text: t.text,
                                 confidence: t.confidence,
+                                source_timestamp_ms,
                             })
                             .await;
                     }
@@ -492,7 +495,7 @@ mod tests {
     // ── Recovery loop integration tests ──
 
     use crate::clients::audio_sink::ListenerAudioSink;
-    use crate::proto::listener_service_server::{
+    use kaguya_protocol::proto::listener_service_server::{
         ListenerService as ListenerServiceTrait, ListenerServiceServer,
     };
     use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};

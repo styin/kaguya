@@ -5,6 +5,7 @@ use std::sync::{
 };
 
 use chrono::Utc;
+use kaguya_protocol::session_scope::SessionScope;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
 
@@ -12,7 +13,6 @@ const MAX_TELEMETRY_EVENTS: usize = 10_000;
 const AGGREGATOR_QUEUE_CAP: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct TelemetryEvent {
     pub id: u64,
     pub timestamp: String,
@@ -25,23 +25,29 @@ pub struct TelemetryEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allocation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub generation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
     #[serde(default)]
     pub fields: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct IncomingTelemetryEvent {
     pub source: String,
     pub kind: String,
     pub instance_id: Option<String>,
     pub session_id: Option<String>,
     pub allocation_id: Option<String>,
+    pub input_id: Option<String>,
     pub generation_id: Option<String>,
     pub request_id: Option<String>,
+    pub task_id: Option<String>,
     #[serde(default)]
     pub fields: serde_json::Value,
 }
@@ -51,10 +57,23 @@ pub struct TelemetryCorrelation {
     pub instance_id: Option<String>,
     pub session_id: Option<String>,
     pub allocation_id: Option<String>,
+    pub input_id: Option<String>,
+    pub generation_id: Option<String>,
+    pub request_id: Option<String>,
+    pub task_id: Option<String>,
+}
+
+impl TelemetryCorrelation {
+    pub fn for_scope(scope: SessionScope) -> Self {
+        Self {
+            instance_id: Some(scope.instance_id().to_string()),
+            session_id: Some(scope.session_id().to_string()),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct TelemetryMetrics {
     pub total_events: u64,
     pub events_by_kind: BTreeMap<String, u64>,
@@ -65,7 +84,6 @@ pub struct TelemetryMetrics {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct RagMetrics {
     pub retrievals: u64,
     pub hits: u64,
@@ -76,7 +94,6 @@ pub struct RagMetrics {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct TalkerMetrics {
     pub dispatches: u64,
     pub first_outputs: u64,
@@ -88,7 +105,6 @@ pub struct TalkerMetrics {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct SandboxMetrics {
     pub executions: u64,
     pub timeouts: u64,
@@ -99,7 +115,6 @@ pub struct SandboxMetrics {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ProcessMetrics {
     pub samples: u64,
     pub last_sample_id: Option<u64>,
@@ -144,52 +159,28 @@ impl TelemetryHub {
         }
     }
 
-    pub async fn emit_incoming(&self, incoming: IncomingTelemetryEvent) -> TelemetryEvent {
-        self.emit_with_correlation(
+    pub fn emit_incoming(&self, incoming: IncomingTelemetryEvent) -> TelemetryEvent {
+        self.emit(
             incoming.source,
             incoming.kind,
             TelemetryCorrelation {
                 instance_id: incoming.instance_id,
                 session_id: incoming.session_id,
                 allocation_id: incoming.allocation_id,
+                input_id: incoming.input_id,
+                generation_id: incoming.generation_id,
+                request_id: incoming.request_id,
+                task_id: incoming.task_id,
             },
-            incoming.generation_id,
-            incoming.request_id,
             incoming.fields,
         )
-        .await
     }
 
-    pub async fn emit(
-        &self,
-        source: impl Into<String>,
-        kind: impl Into<String>,
-        session_id: Option<String>,
-        generation_id: Option<String>,
-        request_id: Option<String>,
-        fields: serde_json::Value,
-    ) -> TelemetryEvent {
-        self.emit_with_correlation(
-            source,
-            kind,
-            TelemetryCorrelation {
-                session_id,
-                ..TelemetryCorrelation::default()
-            },
-            generation_id,
-            request_id,
-            fields,
-        )
-        .await
-    }
-
-    pub async fn emit_with_correlation(
+    pub fn emit(
         &self,
         source: impl Into<String>,
         kind: impl Into<String>,
         correlation: TelemetryCorrelation,
-        generation_id: Option<String>,
-        request_id: Option<String>,
         fields: serde_json::Value,
     ) -> TelemetryEvent {
         let event = TelemetryEvent {
@@ -200,8 +191,10 @@ impl TelemetryHub {
             instance_id: correlation.instance_id,
             session_id: correlation.session_id,
             allocation_id: correlation.allocation_id,
-            generation_id,
-            request_id,
+            input_id: correlation.input_id,
+            generation_id: correlation.generation_id,
+            request_id: correlation.request_id,
+            task_id: correlation.task_id,
             fields,
         };
 
@@ -370,27 +363,27 @@ mod tests {
         let hub = TelemetryHub::new();
         let mut rx = hub.subscribe();
 
-        let event = hub
-            .emit(
-                "gateway",
-                "rag.retrieve.completed",
-                Some("session".into()),
-                Some("generation".into()),
-                None,
-                serde_json::json!({
-                    "duration_ms": 12,
-                    "fused_hits": 3,
-                    "top_score": 0.42,
-                }),
-            )
-            .await;
+        let event = hub.emit(
+            "gateway",
+            "rag.retrieve.completed",
+            TelemetryCorrelation {
+                session_id: Some("session".into()),
+                generation_id: Some("generation".into()),
+                ..TelemetryCorrelation::default()
+            },
+            serde_json::json!({
+                "duration_ms": 12,
+                "fused_hits": 3,
+                "top_score": 0.42,
+            }),
+        );
 
         assert_eq!(event.id, 1);
         let serialized = serde_json::to_value(&event).unwrap();
-        assert_eq!(serialized["sessionId"], "session");
-        assert_eq!(serialized["generationId"], "generation");
-        assert!(serialized.get("conversationId").is_none());
-        assert!(serialized.get("turnId").is_none());
+        assert_eq!(serialized["session_id"], "session");
+        assert_eq!(serialized["generation_id"], "generation");
+        assert!(serialized.get("sessionId").is_none());
+        assert!(serialized.get("conversation_id").is_none());
         assert_eq!(hub.since(0).len(), 1);
         assert_eq!(rx.recv().await.unwrap().kind, "rag.retrieve.completed");
 
@@ -400,6 +393,11 @@ mod tests {
         assert_eq!(metrics.rag.retrievals, 1);
         assert_eq!(metrics.rag.hits, 1);
         assert_eq!(metrics.rag.last_duration_ms, Some(12));
+        let metrics_json = serde_json::to_value(&metrics).unwrap();
+        assert_eq!(metrics_json["total_events"], 1);
+        assert_eq!(metrics_json["rag"]["last_duration_ms"], 12);
+        assert_eq!(metrics_json["rag"]["last_fused_hits"], 3);
+        assert!(metrics_json.get("totalEvents").is_none());
     }
 
     #[tokio::test]
@@ -408,9 +406,7 @@ mod tests {
         hub.emit(
             "supervisor",
             "process.resource.sample",
-            None,
-            None,
-            None,
+            TelemetryCorrelation::default(),
             serde_json::json!({
                 "sample_id": 1,
                 "process": "gateway",
@@ -418,14 +414,11 @@ mod tests {
                 "rss_bytes": 100,
                 "virtual_memory_bytes": 1000,
             }),
-        )
-        .await;
+        );
         hub.emit(
             "supervisor",
             "process.resource.sample",
-            None,
-            None,
-            None,
+            TelemetryCorrelation::default(),
             serde_json::json!({
                 "sample_id": 1,
                 "process": "talker",
@@ -433,14 +426,11 @@ mod tests {
                 "rss_bytes": 200,
                 "virtual_memory_bytes": 2000,
             }),
-        )
-        .await;
+        );
         hub.emit(
             "supervisor",
             "process.resource.sample",
-            None,
-            None,
-            None,
+            TelemetryCorrelation::default(),
             serde_json::json!({
                 "sample_id": 2,
                 "process": "gateway",
@@ -448,8 +438,7 @@ mod tests {
                 "rss_bytes": 70,
                 "virtual_memory_bytes": 700,
             }),
-        )
-        .await;
+        );
 
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         let metrics = hub.metrics();
@@ -459,5 +448,10 @@ mod tests {
         assert_eq!(metrics.process.last_total_rss_bytes, 70);
         assert_eq!(metrics.process.peak_total_rss_bytes, 300);
         assert_eq!(metrics.process.peak_process_rss_bytes, 200);
+        let metrics_json = serde_json::to_value(&metrics).unwrap();
+        assert_eq!(metrics_json["process"]["last_sample_id"], 2);
+        assert_eq!(metrics_json["process"]["last_total_rss_bytes"], 70);
+        assert_eq!(metrics_json["process"]["peak_total_rss_bytes"], 300);
+        assert_eq!(metrics_json["process"]["peak_process_rss_bytes"], 200);
     }
 }

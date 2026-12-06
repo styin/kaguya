@@ -7,8 +7,8 @@
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
-use crate::proto;
-use crate::session_scope::SessionScope;
+use kaguya_protocol::proto;
+use kaguya_protocol::session_scope::SessionScope;
 
 pub struct SandboxClient {
     base_url: String,
@@ -25,7 +25,6 @@ struct AllocationLease {
 }
 
 #[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct StatusResponse {
     enabled: bool,
     backend: String,
@@ -34,7 +33,6 @@ struct StatusResponse {
 }
 
 #[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
 struct AcquireRequest<'a> {
     instance_id: &'a str,
     session_id: &'a str,
@@ -48,7 +46,6 @@ struct AcquireResponse {
 }
 
 #[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
 struct ExecuteRequest<'a> {
     instance_id: &'a str,
     session_id: &'a str,
@@ -57,7 +54,6 @@ struct ExecuteRequest<'a> {
 }
 
 #[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
 struct ReleaseRequest<'a> {
     instance_id: &'a str,
     session_id: &'a str,
@@ -74,19 +70,31 @@ struct ExecuteResponse {
     content: String,
 }
 
+const STATUS_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 impl SandboxClient {
     /// Connect to the Supervisor's provider. An unreachable Supervisor
-    /// disables the tool; a Supervisor serving another scope is an error.
+    /// disables the tool; a Supervisor serving another scope or returning
+    /// an HTTP/schema error fails closed.
     pub async fn connect(base_url: impl Into<String>, scope: SessionScope) -> anyhow::Result<Self> {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         let http = reqwest::Client::new();
-        let status = match Self::fetch_status(&http, &base_url).await {
-            Ok(status) => status,
+        let response = match http
+            .get(format!("{base_url}/api/sandbox/status"))
+            .timeout(STATUS_REQUEST_TIMEOUT)
+            .send()
+            .await
+        {
+            Ok(response) => response,
             Err(error) => {
                 warn!(%error, %base_url, "Supervisor sandbox unavailable; tool disabled");
                 return Ok(Self::disabled(scope));
             }
         };
+        let status = response
+            .error_for_status()?
+            .json::<StatusResponse>()
+            .await?;
         let supervisor_scope = SessionScope::parse(&status.instance_id, &status.session_id)?;
         if supervisor_scope != scope {
             anyhow::bail!("Supervisor serves a different instance/session");
@@ -100,18 +108,6 @@ impl SandboxClient {
             scope,
             allocation: Mutex::new(None),
         })
-    }
-
-    async fn fetch_status(
-        http: &reqwest::Client,
-        base_url: &str,
-    ) -> reqwest::Result<StatusResponse> {
-        http.get(format!("{base_url}/api/sandbox/status"))
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<StatusResponse>()
-            .await
     }
 
     pub fn disabled(scope: SessionScope) -> Self {
@@ -285,15 +281,6 @@ mod tests {
 
     use super::*;
 
-    /// The Supervisor crate compiles its own copy of the shared scope type.
-    fn supervisor_scope(scope: SessionScope) -> kaguya_supervisor::session_scope::SessionScope {
-        kaguya_supervisor::session_scope::SessionScope::parse(
-            &scope.instance_id().to_string(),
-            &scope.session_id().to_string(),
-        )
-        .unwrap()
-    }
-
     fn test_scope() -> SessionScope {
         SessionScope::parse(
             &uuid::Uuid::new_v4().to_string(),
@@ -308,12 +295,13 @@ mod tests {
                 config: RuntimeConfig {
                     profile: Some("test".into()),
                     supervisor_addr: "127.0.0.1:0".into(),
+                    llm: None,
                     sandbox: SandboxConfig::default(),
                     processes: BTreeMap::new(),
                 },
                 base_dir: ".".into(),
             },
-            supervisor_scope(scope),
+            scope,
         )
         .unwrap()
     }
@@ -474,5 +462,41 @@ mod tests {
 
         client.release().await;
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn connect_fails_closed_on_http_error_or_malformed_status_json() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn serve_once(response: &'static str) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+            format!("http://{addr}")
+        }
+
+        let scope = test_scope();
+        let err_500_url = serve_once(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail",
+        )
+        .await;
+        assert!(
+            SandboxClient::connect(err_500_url, scope).await.is_err(),
+            "reachable Supervisor returning 500 must fail closed"
+        );
+
+        let bad_json_url = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"bad\":true}",
+        )
+        .await;
+        assert!(
+            SandboxClient::connect(bad_json_url, scope).await.is_err(),
+            "reachable Supervisor returning malformed status JSON must fail closed"
+        );
     }
 }
