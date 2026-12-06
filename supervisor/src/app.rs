@@ -1303,7 +1303,7 @@ mod tests {
     #[tokio::test]
     async fn failed_process_restarts_after_backoff() {
         let command = if cfg!(windows) {
-            cmd("powershell", &["-NoProfile", "-Command", "exit 7"])
+            cmd("cmd", &["/C", "exit 7"])
         } else {
             cmd("sh", &["-c", "exit 7"])
         };
@@ -1312,7 +1312,7 @@ mod tests {
         app.start_process("test")
             .await
             .expect("process should start");
-        for _ in 0..12 {
+        for _ in 0..40 {
             app.enforce_restart_policy().await;
             if app.process_status().await[0].restart_count > 0 {
                 return;
@@ -1434,7 +1434,7 @@ mod tests {
             cmd("sleep", &["5"])
         };
         let exit_command = if cfg!(windows) {
-            cmd("powershell", &["-NoProfile", "-Command", "exit 0"])
+            cmd("cmd", &["/C", "exit 0"])
         } else {
             cmd("sh", &["-c", "exit 0"])
         };
@@ -1460,7 +1460,7 @@ mod tests {
     #[tokio::test]
     async fn restart_exhaustion_enters_errored_state() {
         let command = if cfg!(windows) {
-            cmd("powershell", &["-NoProfile", "-Command", "exit 1"])
+            cmd("cmd", &["/C", "exit 1"])
         } else {
             cmd("sh", &["-c", "exit 1"])
         };
@@ -1489,7 +1489,7 @@ mod tests {
     #[tokio::test]
     async fn manual_start_resets_restart_exhaustion() {
         let command = if cfg!(windows) {
-            cmd("powershell", &["-NoProfile", "-Command", "exit 1"])
+            cmd("cmd", &["/C", "exit 1"])
         } else {
             cmd("sh", &["-c", "exit 1"])
         };

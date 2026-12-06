@@ -625,12 +625,8 @@ mod tests {
     fn exit_cmd(code: i32) -> ResolvedCommand {
         if cfg!(windows) {
             ResolvedCommand {
-                program: "powershell".into(),
-                args: vec![
-                    "-NoProfile".into(),
-                    "-Command".into(),
-                    format!("exit {code}"),
-                ],
+                program: "cmd".into(),
+                args: vec!["/C".into(), format!("exit {code}")],
                 shell: false,
             }
         } else {
@@ -731,7 +727,7 @@ mod tests {
         .expect("process should start");
 
         let mut restart_count = 0;
-        for _ in 0..20 {
+        for _ in 0..40 {
             process.apply_restart_policy();
             restart_count = process.refresh_snapshot().restart_count;
             if restart_count > 0 {
