@@ -2,11 +2,11 @@
 
 **Version:** 0.1.0
 
-**Updated:** 2026-11-30
+**Updated:** 2026-12-07
 
 **Scope:** Existing voice-stack baseline, Gateway refactor, and the next application systems
 
-**Progress evidence:** R1a instance/deployment closure and the fixed-scope protocol cleanup are implemented on `sessions` with focused Windows validation. The R1a review follow-up (single in-process scope, process-boundary checks only, per-user instance locks, `init-instance --dry-run`, `fork-instance`) has Linux validation (§2.3); supported-host/deployment acceptance remains open. `session-2` continues from `sessions` with the Rust Cargo workspace and `kaguya-protocol` crate, and completes R1b (`turn*` deprecation), the standalone Supervisor wire `snake_case` cleanup, Generation Correctness (`active_generation_id`, stale-output dropping, targeted `BargeIn`, and `Converse` preemption), R1c (identity-write durability, SQLite `event_records`/`generation_triggers`/`memory_sources` store, prefixed UUIDv7 provenance, WS replay/dedup, Supervisor telemetry `input_id`/`task_id`, and proto cleanups), and R1d (Supervisor single deployment resolver, `resolve-plan`, `--startup-config <path|->` JSON payloads, `PathMode`, structured `[...command]` descriptors, `{ env = "VAR_NAME" }` references, root `[llm]` table, and Console consolidation) with Windows validation (§2.3). Cross-host Linux/macOS and live voice/GPU/browser acceptance remain open.
+**Progress evidence:** R1a instance/deployment closure and the fixed-scope protocol cleanup are implemented on `sessions` with focused Windows validation. The R1a review follow-up (single in-process scope, process-boundary checks only, per-user instance locks, `init-instance --dry-run`, `fork-instance`) has Linux validation (§2.3); supported-host/deployment acceptance remains open. `session-2` continues from `sessions` with the Rust Cargo workspace and `kaguya-protocol` crate, and completes R1b (`turn*` deprecation), the standalone Supervisor wire `snake_case` cleanup, Generation Correctness (`active_generation_id`, stale-output dropping, targeted `BargeIn`, and `Converse` preemption), R1c (identity-write durability, SQLite `event_records`/`generation_triggers`/`memory_sources` store, prefixed UUIDv7 provenance, WS replay/dedup, Supervisor telemetry `input_id`/`task_id`, and proto cleanups), and R1d (Supervisor single deployment resolver, `resolve-plan`, `--startup-config <path|->` JSON payloads, `PathMode`, structured `[...command]` descriptors, `{ env = "VAR_NAME" }` references, root `[llm]` table, and Console consolidation) with Windows validation and a live Windows Console/voice/LLM/TTS smoke run (§2.3), plus 3-OS CI (`ubuntu-latest`, `macos-latest`, `windows-latest`) on PR #89 prior to the post-smoke log-filter and docs commit. Live Linux/macOS host runs, live `sandbox_exec`/telemetry runs, and post-`ResponseComplete` Kokoro playback barge-in remain open.
 
 ## 0. How to Use This Plan
 
@@ -200,8 +200,17 @@ R1d launcher configuration resolution and Console consolidation (2026-11-30, Win
 Linux/macOS hosts, Unix `shell = false` / `fsync`, Bubblewrap, and live
 voice/GPU/browser paths were not exercised in this Windows run.
 
-These checks do not establish live
-voice/GPU/browser acceptance, cross-host Windows/macOS/Linux operation, or
+Live Windows Console/voice/LLM/TTS E2E smoke test and log-filter fix (2026-12-06/07, Windows):
+
+| Surface / Suite | Result |
+| --- | --- |
+| Live Console + Supervisor (`--profile app`, `config/kaguya.local.toml`, local `/v1/completions` server on `:1234`, `RealtimeSTT`, `Kokoro`) | Verified TopBar (`ws`/session badge), LeftRail process cards, individual process hot-restart, barge-in preemption, 1000-char (3-response) streaming playback, and `F5` SQLite `transcript_replay` |
+| Supervisor | 59 tests (`41 library + 4 binary + 3 r1d_launcher_cli + 2 contract + 9 native`); `sandbox-jobobject`: 62 tests (`43 library + 4 binary + 3 r1d_launcher_cli + 3 contract + 9 native`) with `--test-threads=1` (`docker_backend_contract_when_available` skipped without Docker) |
+| Formatting / diff | `cargo fmt --all --check`, `git diff --check` |
+
+Live Linux/macOS host runs, live `sandbox_exec`/telemetry endpoint checks, and R1a's unexercised macOS/duplicate-instance manual checks were not exercised in this pass (3-OS automated CI passed on PR #89 prior to the log-filter and docs commit). Live run observations: (1) `RealtimeSTT` `\r`-only spinner updates (`speak now`, `recording`, `transcribing`) previously bypassed line-based filtering into `LogStore` (fixed in `supervisor/src/process.rs` and `supervisor/src/logs.rs`); (2) once LLM streaming emits `ResponseComplete` and clears `active_generation`, `P2 vad_speech_start` does not stop still-playing `Kokoro` audio until the next `Converse` calls `speaker.reset()` after STT finishes (~3.76s on `distil-large-v3`); (3) `PrefillCache` (`max_tokens: 0`) returned HTTP 400 from the local `/v1/completions` server (non-fatal); (4) React `<StrictMode>` causes paired dev WebSocket connect/disconnect log lines on `F5`.
+
+These checks do not establish cross-host Windows/macOS/Linux live acceptance or
 completion of the deferred R2-R8 systems. The audit removed compatibility
 scaffolding and false-success paths; remaining architecture work stays in the
 stages below.
@@ -211,7 +220,7 @@ stages below.
 | Stage | Focus | Main prerequisites | Status |
 | --- | --- | --- | --- |
 | R0 | Structural extraction and documentation alignment | Existing baseline | Complete for this extraction; Windows checks passed; R8 responsiveness/live/cross-host acceptance remains open |
-| R1 | Instance/session identity; `turn*` deprecation; generation correctness; persistence & provenance; configuration foundation | R0 | R1a, R1b, wire `snake_case` cleanup, generation correctness, R1c, and R1d complete with Windows checks; cross-host/live acceptance remains open |
+| R1 | Instance/session identity; `turn*` deprecation; generation correctness; persistence & provenance; configuration foundation | R0 | R1a, R1b, wire `snake_case` cleanup, generation correctness, R1c, and R1d complete with Windows automated + live Console/voice/LLM/TTS smoke acceptance; cross-host Linux/macOS live acceptance remains open |
 | R2 | Policy management | R1 identity and R1d deployment policy foundation | Pending |
 | R3 | Task management and lifecycle | R1; R2 approval semantics | Volatile delegation precursor only |
 | R4 | Workspace management and lifecycle | R1/R3 association contracts | Configured-root precursor only |
@@ -331,7 +340,7 @@ tuning value into the root remain out of scope.
 - [x] **Precedence + single-owner settings:** Stripped inherited `KAGUYA_*` env vars (case-insensitively on Windows) from managed children and disabled `.env` autoload in Talker (`talker/config.py`, `talker/main.py`). Removed duplicated `server.ws_addr`, `server.grpc_addr`, and `supervisor.url` from `gateway/gateway.toml`, split `[init_templates]` from `[files]`, derived Talker's `llm_base_url` and `llm_server` health URL from `[llm]`, enforced `#[serde(deny_unknown_fields)]` on final R1d settings structs and sub-tables, and enforced fail-closed `{ env = "VAR_NAME" }` parsing on `[...env]` entries without leaking values.
 - [x] **Launch contract + snapshot pinning:** Replaced `command`/`command_win32` shell strings with structured `[...command]` launch descriptors (`unix`/`windows` overrides, `shell = false` default, explicit opt-in `shell = true` escape hatch, checked-in profiles at `shell = false`), piping startup JSON over `stdin` (`--startup-config -`). Pinned the resolved deployment snapshot for the Supervisor lifetime across child restarts; launch configuration remains trusted executable input.
 - [x] **Diagnostics:** Made `kaguya-supervisor validate-config` and `show-config` share `resolve_deployment` with launch and `resolve-plan`, returning a typed, allowlisted, redacted `DiagnosticsReport` struct without launching processes or writing instance data.
-- [ ] **Documentation + acceptance:** Reconciled `docs/r1a-identity.md`, `docs/spec-gateway-v0.1.0.md`, `docs/spec-endpoint-v0.1.0.md`, `docs/telemetry-e2e-testing.md`, `console/README.md`, and `talker/README.md` with the launcher boundary and recorded Windows validation (§2.3). Cross-host Linux/macOS acceptance remains open.
+- [x] **Documentation + acceptance:** Reconciled `docs/r1a-identity.md`, `docs/spec-gateway-v0.1.0.md`, `docs/spec-endpoint-v0.1.0.md`, `docs/telemetry-e2e-testing.md`, `console/README.md`, and `talker/README.md` with the launcher boundary and recorded Windows validation plus the live Windows Console/voice/LLM/TTS smoke run (§2.3); 3-OS CI passed on PR #89 prior to the log-filter commit. Cross-host Linux/macOS live acceptance remains open.
 
 ### R2 — Policy Management
 

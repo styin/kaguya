@@ -5,7 +5,7 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use serde::Serialize;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -14,6 +14,7 @@ use tracing::{info, warn};
 use crate::config::ResolvedCommand;
 
 pub const MANAGED_PROCESS_LOG_PREFIX: &str = "__KAGUYA_MANAGED_LOG__ ";
+const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ManagedProcessSpec {
@@ -418,22 +419,84 @@ where
     R: AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(reader).lines();
-        loop {
-            match lines.next_line().await {
-                Ok(Some(line)) => emit_managed_process_log(&process, stream, &line, &log_sink),
-                Ok(None) => break,
-                Err(e) => {
-                    warn!(
-                        process = %process,
-                        stream,
-                        "failed reading managed process log stream: {e}"
-                    );
-                    break;
-                }
+        forward_log_stream(&process, stream, reader, &log_sink).await;
+    })
+}
+
+async fn forward_log_stream<R>(
+    process: &str,
+    stream: &str,
+    mut reader: R,
+    log_sink: &Option<mpsc::UnboundedSender<ManagedProcessLogLine>>,
+) where
+    R: AsyncRead + Unpin,
+{
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => {
+                flush_log_buffer(process, stream, &mut buf, true, log_sink);
+                break;
+            }
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                flush_log_buffer(process, stream, &mut buf, false, log_sink);
+            }
+            Err(e) => {
+                flush_log_buffer(process, stream, &mut buf, true, log_sink);
+                warn!(
+                    process = %process,
+                    stream,
+                    "failed reading managed process log stream: {e}"
+                );
+                break;
             }
         }
-    })
+    }
+}
+
+fn flush_log_buffer(
+    process: &str,
+    stream: &str,
+    buf: &mut Vec<u8>,
+    eof: bool,
+    log_sink: &Option<mpsc::UnboundedSender<ManagedProcessLogLine>>,
+) {
+    while let Some(pos) = buf.iter().position(|&b| b == b'\n' || b == b'\r') {
+        if pos > 0 {
+            let line = String::from_utf8_lossy(&buf[..pos]);
+            emit_managed_process_log(process, stream, &line, log_sink);
+        }
+        let advance = if buf[pos] == b'\r' && buf.get(pos + 1) == Some(&b'\n') {
+            pos + 2
+        } else {
+            pos + 1
+        };
+        buf.drain(..advance);
+    }
+
+    while buf.len() >= MAX_LOG_LINE_BYTES {
+        let split = utf8_safe_prefix_len(buf, MAX_LOG_LINE_BYTES);
+        let line = String::from_utf8_lossy(&buf[..split]);
+        emit_managed_process_log(process, stream, &line, log_sink);
+        buf.drain(..split);
+    }
+
+    if eof && !buf.is_empty() {
+        let line = String::from_utf8_lossy(buf);
+        emit_managed_process_log(process, stream, &line, log_sink);
+        buf.clear();
+    }
+}
+
+fn utf8_safe_prefix_len(bytes: &[u8], max_len: usize) -> usize {
+    let mut end = bytes.len().min(max_len);
+    let min_end = end.saturating_sub(3);
+    while end > min_end && end < bytes.len() && (bytes[end] & 0b1100_0000) == 0b1000_0000 {
+        end -= 1;
+    }
+    end
 }
 
 fn emit_managed_process_log(
@@ -733,5 +796,44 @@ mod tests {
             "got: {joined}"
         );
         assert!(!joined.contains("must-not-reach-child"));
+    }
+
+    #[tokio::test]
+    async fn log_forwarder_splits_carriage_return_spinner_frames_immediately() {
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let task = spawn_process_log_forwarder("talker".into(), "stdout", reader, Some(tx));
+
+        // Simulate RealtimeSTT writing CR-only spinner updates without a trailing newline.
+        writer
+            .write_all(b"\r\r- speak now\r\\ recording\r- transcribing\r")
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+
+        let mut received = Vec::new();
+        for _ in 0..3 {
+            let entry = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("CR-delimited frame should flush before newline or EOF")
+                .expect("channel should remain open");
+            received.push(entry.line);
+        }
+        assert_eq!(
+            received,
+            vec!["- speak now", "\\ recording", "- transcribing"]
+        );
+
+        // Verify CRLF split across writes and EOF flush without newline.
+        writer.write_all(b"real line\r").await.unwrap();
+        writer.write_all(b"\ntrailing").await.unwrap();
+        drop(writer);
+        task.await.unwrap();
+
+        let mut rest = Vec::new();
+        while let Some(entry) = rx.recv().await {
+            rest.push(entry.line);
+        }
+        assert_eq!(rest, vec!["real line", "trailing"]);
     }
 }
