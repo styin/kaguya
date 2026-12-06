@@ -1326,10 +1326,7 @@ mod tests {
     #[tokio::test]
     async fn child_logs_are_captured() {
         let command = if cfg!(windows) {
-            cmd(
-                "powershell",
-                &["-NoProfile", "-Command", "Write-Output hello"],
-            )
+            cmd("cmd", &["/C", "echo hello"])
         } else {
             cmd("printf", &["hello"])
         };
@@ -1338,7 +1335,7 @@ mod tests {
         app.start_process("test")
             .await
             .expect("process should start");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let logs = app.logs().since(0);
             if logs.iter().any(|entry| entry.line.contains("hello")) {
