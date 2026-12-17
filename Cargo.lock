@@ -933,6 +933,7 @@ dependencies = [
  "serde_json",
  "sysinfo",
  "tokio",
+ "tokio-util",
  "toml",
  "tonic",
  "tracing",

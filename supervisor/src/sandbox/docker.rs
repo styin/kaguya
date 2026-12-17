@@ -197,63 +197,68 @@ impl SandboxBackend for DockerBackend {
             Err(e) => return ExecResult::backend_error(e),
         };
 
-        let interp = req.language.unix_interp();
-        let secs = req.timeout.as_secs().max(1);
-        // Unique per-exec runfile so concurrent calls in one container don't
-        // clobber each other; removed after the interpreter exits.
-        let runfile = format!("/home/sandbox/{}", script_name(req.language.ext()));
-        // Upload code in a separate exec so the program exec can use stdin for
-        // the documented `stdin` argument.
-        let upload_shell = format!("cat > {runfile}");
-        let mut upload_cmd = Command::new(&self.docker_cli);
-        configure_process_group(&mut upload_cmd);
-        upload_cmd
-            .args(["exec", "-i", &id, "sh", "-c", &upload_shell])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let upload_child = match upload_cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => return ExecResult::backend_error(format!("docker exec upload spawn: {e}")),
-        };
-
-        let backstop = req.timeout + Duration::from_secs(5);
-        let upload = run_spawned(
-            upload_child,
-            Some(req.code.clone()),
-            backstop,
-            req.max_output_bytes,
-            || {},
-        )
-        .await;
-        if upload.exit_code != 0 {
-            return ExecResult::backend_error(format!(
-                "docker code upload failed: stdout={} stderr={}",
-                upload.stdout, upload.stderr
-            ));
-        }
-
-        let shell =
-            format!("timeout -k 2 {secs} {interp} {runfile}; rc=$?; rm -f {runfile}; exit $rc");
-
+        // The Docker CLI is not the remote process. Keep its input open as a
+        // control channel; the in-container runner owns a per-invocation group.
         let mut cmd = Command::new(&self.docker_cli);
         configure_process_group(&mut cmd);
-        cmd.args(["exec", "-i", &id, "sh", "-c", &shell])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let child = match cmd.spawn() {
+        cmd.args([
+            "exec",
+            "-i",
+            &id,
+            "python3",
+            "-I",
+            "-c",
+            include_str!("docker_runner.py"),
+            req.language.unix_interp(),
+            &script_name(req.language.ext()),
+            &req.timeout.as_secs().to_string(),
+        ])
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        if req.cancel.is_cancelled() {
+            return ExecResult::cancelled();
+        }
+        let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => return ExecResult::backend_error(format!("docker exec spawn: {e}")),
         };
-
-        // Outer backstop in case docker itself hangs.
-        let mut r = run_spawned(child, req.stdin, backstop, req.max_output_bytes, || {}).await;
-        if r.exit_code == 124 {
-            // coreutils `timeout` ⇒ timed out
-            r.timed_out = true;
+        let mut control = child.stdin.take().expect("piped docker control");
+        let frame = format!("{}\n", serde_json::json!([req.code, req.stdin]));
+        let backstop = req.timeout + Duration::from_secs(5);
+        let run = run_spawned(
+            child,
+            None,
+            backstop,
+            req.max_output_bytes,
+            tokio_util::sync::CancellationToken::new(),
+            || {},
+        );
+        tokio::pin!(run);
+        let mut result = tokio::select! {
+            result = &mut run => result,
+            _ = async {
+                use tokio::io::AsyncWriteExt;
+                tokio::select! {
+                    biased;
+                    _ = req.cancel.cancelled() => (),
+                    sent = control.write_all(frame.as_bytes()) => {
+                        if sent.is_ok() { req.cancel.cancelled().await; }
+                    }
+                }
+                drop(control); // EOF cancels even when an upload was interrupted.
+            } => run.await,
+        };
+        if result.exit_code == 125 && req.cancel.is_cancelled() {
+            result.cancelled = true;
+            result.exit_code = -1;
+        } else if result.exit_code == 124 {
+            result.timed_out = true;
+        } else if result.timed_out {
+            result.backend_error = Some("docker runner did not acknowledge termination".into());
         }
-        r
+        result
     }
 
     async fn cleanup(&self, allocation: &str) {

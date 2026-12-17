@@ -28,6 +28,7 @@ pub struct LogEntry {
 pub struct LogStore {
     entries: Arc<Mutex<VecDeque<LogEntry>>>,
     next_id: Arc<AtomicU64>,
+    pub(crate) stream_id: uuid::Uuid,
     tx: broadcast::Sender<LogEntry>,
 }
 
@@ -37,6 +38,7 @@ impl LogStore {
         Self {
             entries: Arc::new(Mutex::new(VecDeque::new())),
             next_id: Arc::new(AtomicU64::new(1)),
+            stream_id: uuid::Uuid::new_v4(),
             tx,
         }
     }
@@ -55,6 +57,7 @@ impl LogStore {
             if segment.trim().is_empty() || is_transient_status_line(segment) {
                 continue;
             }
+            let mut entries = self.entries.lock().expect("log store lock poisoned");
             let entry = LogEntry {
                 id: self.next_id.fetch_add(1, Ordering::SeqCst),
                 timestamp: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
@@ -64,12 +67,9 @@ impl LogStore {
                 line: segment.to_string(),
             };
 
-            {
-                let mut entries = self.entries.lock().expect("log store lock poisoned");
-                entries.push_back(entry.clone());
-                while entries.len() > MAX_LOG_ENTRIES {
-                    entries.pop_front();
-                }
+            entries.push_back(entry.clone());
+            while entries.len() > MAX_LOG_ENTRIES {
+                entries.pop_front();
             }
 
             let _ = self.tx.send(entry);

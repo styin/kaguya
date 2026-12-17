@@ -8,8 +8,9 @@ The contract under test is:
 - `stdin` is delivered to the executed program.
 - execution timeout returns promptly;
 - stdout/stderr are capped and report `truncated = true`;
-- files persist within one session;
-- files do not leak across sessions;
+- files persist within one allocation;
+- files do not leak across allocations;
+- cancelling one request stops its work without deleting shared files or releasing the allocation;
 - cleanup followed by reacquisition starts from a clean filesystem.
 
 The shared test suite lives at:
@@ -17,6 +18,41 @@ The shared test suite lives at:
 ```text
 supervisor/tests/sandbox_backend_contract.rs
 ```
+
+## Execution cancellation
+
+Gateway sends `POST /api/sandbox/{handle}/cancel` with the same
+`{instance_id, session_id, request_id}` as execute. This is a Supervisor HTTP
+RPC, not a Talker protobuf. The scope and opaque handle must match. A request
+ID identifies one invocation; it is not an allocation, task or future run ID.
+
+The response is `{ok, error}`. Success means a stop was recorded before
+execution, the matching worker has stopped, or the operation had already
+finished. It does not undo side effects. Repeating cancel is safe. A rejected
+request or transport timeout is not confirmation. Use the execution result
+and `sandbox.exec.completed` to distinguish cancellation (`cancelled: true`)
+from a timeout or normal completion. Pre-cancelled requests never launch.
+The provider keeps one terminal marker per request until handle release to
+prevent a late or duplicate execute from running. These markers do not survive
+Supervisor restart and are not a durable task ledger.
+
+Native and Bubblewrap use the existing process-tree cleanup path. Windows
+Job Object also closes the job. Docker requires Python 3 in the Linux image:
+the embedded runner receives code and program input as a JSON line, then
+watches the control stream for EOF. It terminates the invocation's process
+group inside the container, not the whole shared container. This is operational
+cleanup, not a guarantee against code escaping a process group.
+
+Gateway STOP cancels the current dispatch tokens without waiting on the
+pipeline thread and suppresses cancelled P3 results. Supervisor owns execution
+even if an HTTP waiter disconnects. Release first closes admission and drains
+workers, then cleans allocation scratch. Persistent project files, workspace
+publication and task/run selection are outside this RPC.
+
+Run `cargo test -p kaguya-supervisor --all-features -- --test-threads=1`
+and `cargo test -p kaguya-gateway sandbox_tool_dispatch_completes_full_supervisor_chain`.
+Set `KAGUYA_REQUIRE_DOCKER=1` or, on Linux, `KAGUYA_REQUIRE_BUBBLEWRAP=1`
+to fail rather than skip an unavailable backend.
 
 ## Backend matrix
 

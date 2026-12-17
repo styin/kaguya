@@ -298,3 +298,40 @@ fn process_is_running(pid: &str) -> bool {
         .map(|status| status.success())
         .unwrap_or(false)
 }
+
+#[tokio::test]
+async fn targeted_cancel_keeps_sibling_alive_and_release_drains_it() {
+    use std::time::Duration;
+    let provider =
+        SandboxProvider::new(SandboxManager::from_config(&SandboxConfig::default()).unwrap());
+    let allocation = uuid::Uuid::new_v4().to_string();
+    let handle = provider.acquire(&allocation).await.unwrap();
+    let start = |id: &'static str| {
+        let provider = provider.clone();
+        let handle = handle.clone();
+        tokio::spawn(async move {
+            let args = serde_json::json!({"language":"python",
+                "code":format!("import time; open('{id}', 'w').close(); time.sleep(30)")});
+            let output = provider.execute(&handle, id, &args.to_string()).await;
+            serde_json::from_str::<serde_json::Value>(&output).unwrap()
+        })
+    };
+    let a = start("first");
+    let b = start("second");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let result = provider.execute(&handle, &uuid::Uuid::new_v4().to_string(),
+                r#"{"language":"python","code":"import os; print(os.path.exists('first') and os.path.exists('second'))"}"#).await;
+            if result.contains("True") { break; }
+        }
+        let duplicate = provider.execute(&handle, "first", "{}").await;
+        assert!(duplicate.contains("duplicate sandbox request_id"));
+        provider.cancel(&handle, "first").await.unwrap();
+        provider.cancel(&handle, "first").await.unwrap();
+        assert_eq!(a.await.unwrap()["cancelled"], true);
+        assert!(!b.is_finished());
+        provider.release(&handle).await.unwrap();
+        assert_eq!(b.await.unwrap()["cancelled"], true);
+        assert!(provider.cancel(&handle, "second").await.is_err());
+    }).await.expect("cancel/release must not wait for the execution timeout");
+}

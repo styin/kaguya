@@ -24,8 +24,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -96,6 +97,7 @@ pub struct ExecRequest {
     pub stdin: Option<String>,
     pub timeout: Duration,
     pub max_output_bytes: usize,
+    pub cancel: CancellationToken,
 }
 
 #[derive(serde::Deserialize)]
@@ -112,11 +114,19 @@ pub struct ExecResult {
     pub stderr: String,
     pub exit_code: i32,
     pub timed_out: bool,
+    pub cancelled: bool,
     pub truncated: bool,
     pub backend_error: Option<String>,
 }
 
 impl ExecResult {
+    fn cancelled() -> Self {
+        Self {
+            cancelled: true,
+            exit_code: -1,
+            ..Default::default()
+        }
+    }
     pub fn backend_error(msg: impl Into<String>) -> Self {
         Self {
             exit_code: -1,
@@ -131,6 +141,7 @@ impl ExecResult {
             "stderr": self.stderr,
             "exit_code": self.exit_code,
             "timed_out": self.timed_out,
+            "cancelled": self.cancelled,
             "truncated": self.truncated,
             "error": self.backend_error,
         })
@@ -299,6 +310,19 @@ impl SandboxManager {
 
     /// Parse Tool Manager arguments and execute through the selected backend.
     pub async fn exec_result_from_json(&self, allocation: &str, args_json: &str) -> ExecResult {
+        self.exec_result_with_cancel(allocation, args_json, CancellationToken::new())
+            .await
+    }
+
+    pub async fn exec_result_with_cancel(
+        &self,
+        allocation: &str,
+        args_json: &str,
+        cancel: CancellationToken,
+    ) -> ExecResult {
+        if cancel.is_cancelled() {
+            return ExecResult::cancelled();
+        }
         if !self.enabled {
             return ExecResult::backend_error("sandbox is disabled");
         }
@@ -320,6 +344,7 @@ impl SandboxManager {
             stdin: args.stdin,
             timeout: self.default_timeout,
             max_output_bytes: self.max_output_bytes,
+            cancel,
         };
         self.backend.execute(allocation, req).await
     }
@@ -341,15 +366,78 @@ impl SandboxManager {
 #[derive(Clone)]
 pub struct SandboxProvider {
     manager: Arc<SandboxManager>,
-    /// Opaque handle → allocation ID.
-    handles: Arc<Mutex<HashMap<String, String>>>,
+    /// Serialize allocation publication and teardown, never execution or STOP.
+    lifecycle: Arc<Mutex<()>>,
+    handles: Arc<Mutex<HashMap<String, Arc<Allocation>>>>,
     telemetry: Option<(TelemetryHub, SessionScope)>,
+}
+
+struct Allocation {
+    id: String,
+    state: Mutex<AllocationState>,
+}
+
+#[derive(Default)]
+struct AllocationState {
+    closed: bool,
+    // Keep request tombstones for this allocation's lifetime. A late execute
+    // must not undo an earlier cancel or repeat a completed side effect.
+    requests: HashMap<String, RequestState>,
+}
+
+#[derive(Clone)]
+enum RequestState {
+    Running(Execution),
+    Cancelled,
+    Finished,
+    Unconfirmed,
+}
+
+#[derive(Clone)]
+struct Execution {
+    cancel: CancellationToken,
+    done: watch::Receiver<Option<bool>>,
+}
+
+impl Execution {
+    async fn stopped(mut self) -> bool {
+        matches!(
+            self.done.wait_for(Option::is_some).await.as_deref(),
+            Ok(Some(true))
+        )
+    }
+}
+
+impl Allocation {
+    async fn stop(&self) {
+        let executions = {
+            let mut state = self.state.lock().await;
+            state.closed = true;
+            state
+                .requests
+                .values()
+                .filter_map(|request| match request {
+                    RequestState::Running(run) => Some(run.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for execution in &executions {
+            execution.cancel.cancel();
+        }
+        for execution in executions {
+            if !execution.stopped().await {
+                warn!(allocation_id = %self.id, "sandbox termination not confirmed during teardown");
+            }
+        }
+    }
 }
 
 impl SandboxProvider {
     pub fn new(manager: SandboxManager) -> Self {
         Self {
             manager: Arc::new(manager),
+            lifecycle: Arc::new(Mutex::new(())),
             handles: Arc::new(Mutex::new(HashMap::new())),
             telemetry: None,
         }
@@ -374,6 +462,7 @@ impl SandboxProvider {
     }
 
     pub async fn acquire(&self, allocation_id: &str) -> anyhow::Result<String> {
+        let _lifecycle = self.lifecycle.lock().await;
         if !self.is_enabled() {
             anyhow::bail!("sandbox provider is disabled");
         }
@@ -388,7 +477,7 @@ impl SandboxProvider {
             .lock()
             .await
             .iter()
-            .find(|(_, existing)| *existing == allocation_id)
+            .find(|(_, existing)| existing.id == allocation_id)
         {
             debug!(%allocation_id, %handle, "reusing sandbox handle");
             return Ok(handle.clone());
@@ -397,14 +486,14 @@ impl SandboxProvider {
         self.manager.acquire(allocation_id).await?;
 
         let mut handles = self.handles.lock().await;
-        if let Some((handle, _)) = handles
-            .iter()
-            .find(|(_, existing)| *existing == allocation_id)
-        {
-            return Ok(handle.clone());
-        }
         let handle = Uuid::new_v4().to_string();
-        handles.insert(handle.clone(), allocation_id.to_string());
+        handles.insert(
+            handle.clone(),
+            Arc::new(Allocation {
+                id: allocation_id.to_string(),
+                state: Mutex::new(AllocationState::default()),
+            }),
+        );
         info!(
             %allocation_id,
             %handle,
@@ -419,63 +508,169 @@ impl SandboxProvider {
             return ExecResult::backend_error("sandbox request_id must not be empty")
                 .to_tool_json();
         }
-        let Some(allocation_id) = self.handles.lock().await.get(handle).cloned() else {
+        let Some(allocation) = self.handles.lock().await.get(handle).cloned() else {
             return ExecResult::backend_error("unknown or released sandbox handle").to_tool_json();
         };
+        let (finish, done) = watch::channel(None);
+        let cancel = CancellationToken::new();
+        {
+            let mut state = allocation.state.lock().await;
+            if state.closed {
+                return ExecResult::backend_error("sandbox allocation is closing").to_tool_json();
+            }
+            if let Some(existing) = state.requests.get(request_id) {
+                return if matches!(existing, RequestState::Cancelled) {
+                    ExecResult::cancelled().to_tool_json()
+                } else {
+                    ExecResult::backend_error("duplicate sandbox request_id").to_tool_json()
+                };
+            }
+            state.requests.insert(
+                request_id.to_string(),
+                RequestState::Running(Execution {
+                    cancel: cancel.clone(),
+                    done,
+                }),
+            );
+        }
+        // The Supervisor owns execution even if the HTTP waiter disconnects.
+        let provider = self.clone();
+        let request_id = request_id.to_string();
+        let args_json = args_json.to_string();
+        tokio::spawn(async move {
+            let result = provider
+                .run_execution(&allocation.id, &request_id, &args_json, cancel)
+                .await;
+            let confirmed = result.backend_error.is_none();
+            let terminal = if !confirmed {
+                RequestState::Unconfirmed
+            } else if result.cancelled {
+                RequestState::Cancelled
+            } else {
+                RequestState::Finished
+            };
+            allocation
+                .state
+                .lock()
+                .await
+                .requests
+                .insert(request_id, terminal);
+            finish.send_replace(Some(confirmed));
+            result.to_tool_json()
+        })
+        .await
+        .unwrap_or_else(|error| {
+            ExecResult::backend_error(format!("execution worker failed: {error}")).to_tool_json()
+        })
+    }
+
+    async fn run_execution(
+        &self,
+        allocation_id: &str,
+        request_id: &str,
+        args_json: &str,
+        cancel: CancellationToken,
+    ) -> ExecResult {
         debug!(
             %allocation_id,
-            %handle,
+            %request_id,
             backend = self.backend_name(),
             "executing sandbox request"
         );
         let started = std::time::Instant::now();
         let result = self
             .manager
-            .exec_result_from_json(&allocation_id, args_json)
+            .exec_result_with_cancel(allocation_id, args_json, cancel)
             .await;
         if let Some((telemetry, scope)) = &self.telemetry {
             let mut correlation = TelemetryCorrelation::for_scope(*scope);
-            correlation.allocation_id = Some(allocation_id);
+            correlation.allocation_id = Some(allocation_id.to_string());
             correlation.request_id = Some(request_id.to_string());
             telemetry.emit(
                 "supervisor",
                 "sandbox.exec.completed",
                 correlation,
                 serde_json::json!({
-                    "handle": handle,
                     "backend": self.backend_name(),
                     "duration_ms": started.elapsed().as_millis() as u64,
                     "exit_code": result.exit_code,
                     "timed_out": result.timed_out,
+                    "cancelled": result.cancelled,
                     "truncated": result.truncated,
                     "stdout_bytes": result.stdout.len(),
                     "stderr_bytes": result.stderr.len(),
-                    "error": result.backend_error,
+                    "error": result.backend_error.as_ref().map(|_| "backend_error"),
                 }),
             );
         }
-        result.to_tool_json()
+        result
+    }
+
+    /// Acknowledge only after an active execution has stopped. Unknown request
+    /// IDs become cancellation tombstones, covering cancel-before-execute races.
+    pub async fn cancel(&self, handle: &str, request_id: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !request_id.trim().is_empty(),
+            "sandbox request_id must not be empty"
+        );
+        let allocation = self
+            .handles
+            .lock()
+            .await
+            .get(handle)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("unknown or released sandbox handle"))?;
+        let execution = {
+            let mut state = allocation.state.lock().await;
+            anyhow::ensure!(!state.closed, "sandbox allocation is closing");
+            match state
+                .requests
+                .entry(request_id.to_string())
+                .or_insert(RequestState::Cancelled)
+            {
+                RequestState::Running(run) => run.clone(),
+                RequestState::Finished | RequestState::Cancelled => return Ok(()),
+                RequestState::Unconfirmed => anyhow::bail!("execution termination unconfirmed"),
+            }
+        };
+        execution.cancel.cancel();
+        anyhow::ensure!(
+            execution.stopped().await,
+            "execution termination unconfirmed"
+        );
+        Ok(())
     }
 
     pub async fn release(&self, handle: &str) -> anyhow::Result<()> {
-        let Some(allocation_id) = self.handles.lock().await.remove(handle) else {
+        let provider = self.clone();
+        let handle = handle.to_owned();
+        tokio::spawn(async move { provider.release_inner(&handle).await }).await?
+    }
+
+    async fn release_inner(&self, handle: &str) -> anyhow::Result<()> {
+        let _lifecycle = self.lifecycle.lock().await;
+        let Some(allocation) = self.handles.lock().await.remove(handle) else {
             anyhow::bail!("unknown or released sandbox handle");
         };
-        self.manager.cleanup(&allocation_id).await;
+        allocation.stop().await;
+        let allocation_id = &allocation.id;
+        self.manager.cleanup(allocation_id).await;
         info!(%allocation_id, %handle, "released sandbox handle");
         Ok(())
     }
 
     pub async fn cleanup_allocations(&self) {
+        let _lifecycle = self.lifecycle.lock().await;
         let allocations = {
             let mut handles = self.handles.lock().await;
             handles
                 .drain()
-                .map(|(_, allocation_id)| allocation_id)
+                .map(|(_, allocation)| allocation)
                 .collect::<Vec<_>>()
         };
-        for allocation_id in allocations {
-            self.manager.cleanup(&allocation_id).await;
+        for allocation in allocations {
+            allocation.stop().await;
+            self.manager.cleanup(&allocation.id).await;
         }
     }
 
@@ -542,6 +737,7 @@ pub(crate) async fn run_spawned(
     program_stdin: Option<String>,
     timeout: Duration,
     cap: usize,
+    cancel: CancellationToken,
     on_exit: impl FnOnce(),
 ) -> ExecResult {
     let stdin = child.stdin.take();
@@ -568,14 +764,31 @@ pub(crate) async fn run_spawned(
 
     let mut timed_out = false;
     let mut backend_error = None;
-    let exit_code = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(status)) => status.code().unwrap_or(-1),
-        Ok(Err(e)) => {
+    let mut cancelled = false;
+    let wait_result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => { cancelled = true; None },
+        result = tokio::time::timeout(timeout, child.wait()) => Some(result),
+    };
+    let exit_code = match wait_result {
+        None => {
+            kill_tree(&mut child).await;
+            if !matches!(
+                tokio::time::timeout(SANDBOX_CLEANUP_GRACE, child.wait()).await,
+                Ok(Ok(_))
+            ) {
+                backend_error = Some("sandbox child termination unconfirmed".into());
+                cancelled = false;
+            }
+            -1
+        }
+        Some(Ok(Ok(status))) => status.code().unwrap_or(-1),
+        Some(Ok(Err(e))) => {
             backend_error = Some(format!("wait failed: {e}"));
             kill_tree(&mut child).await;
             -1
         }
-        Err(_) => {
+        Some(Err(_)) => {
             timed_out = true;
             kill_tree(&mut child).await;
             let _ = tokio::time::timeout(SANDBOX_CLEANUP_GRACE, child.wait()).await;
@@ -594,6 +807,7 @@ pub(crate) async fn run_spawned(
         stderr: err,
         exit_code,
         timed_out,
+        cancelled,
         truncated: ot || et,
         backend_error,
     }

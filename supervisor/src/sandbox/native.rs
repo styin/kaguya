@@ -52,18 +52,30 @@ impl SandboxBackend for NativeBackend {
         let mut last = String::new();
         let mut result = None;
         for cand in req.language.native_candidates() {
+            if req.cancel.is_cancelled() {
+                result = Some(ExecResult::cancelled());
+                break;
+            }
             let mut cmd = Command::new(cand);
             configure_process_group(&mut cmd);
             cmd.arg(&script)
                 .current_dir(&dir)
+                .kill_on_drop(true)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             match cmd.spawn() {
                 Ok(child) => {
                     result = Some(
-                        run_spawned(child, req.stdin, req.timeout, req.max_output_bytes, || {})
-                            .await,
+                        run_spawned(
+                            child,
+                            req.stdin,
+                            req.timeout,
+                            req.max_output_bytes,
+                            req.cancel,
+                            || {},
+                        )
+                        .await,
                     );
                     break;
                 }

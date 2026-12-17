@@ -168,6 +168,10 @@ impl SandboxBackend for JobObjectBackend {
         }
         let result = match spawned {
             Err(error) => ExecResult::backend_error(error),
+            Ok(mut child) if req.cancel.is_cancelled() => {
+                let _ = child.kill().await;
+                ExecResult::cancelled()
+            }
             Ok(mut child) => {
                 if let Err(error) = assign_and_resume(&child, &job) {
                     drop(job);
@@ -175,9 +179,14 @@ impl SandboxBackend for JobObjectBackend {
                     let _ = tokio::time::timeout(SANDBOX_CLEANUP_GRACE, child.wait()).await;
                     ExecResult::backend_error(format!("assign and resume job process: {error}"))
                 } else {
-                    run_spawned(child, req.stdin, req.timeout, req.max_output_bytes, || {
-                        drop(job)
-                    })
+                    run_spawned(
+                        child,
+                        req.stdin,
+                        req.timeout,
+                        req.max_output_bytes,
+                        req.cancel,
+                        || drop(job),
+                    )
                     .await
                 }
             }

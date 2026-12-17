@@ -39,7 +39,8 @@ Useful correlation fields (`snake_case`):
 - `request_id`: the tool call when applicable.
 - `task_id`: the delegated Reasoner task when applicable.
 - `allocation_id`: the sandbox allocation when applicable.
-- `tool`, `backend`, `handle`: operation-specific log/event fields.
+- `backend`: execution backend. Use `request_id` for cancellation and correlation;
+  the allocation handle is a routing parameter, not an event ID.
 
 Gateway telemetry ingress requires its configured instance/session pair. Missing
 or mismatched ownership is rejected before event storage/aggregation. Supervisor's
@@ -71,8 +72,22 @@ Initial event kinds:
 | `talker.dispatch.started` | Gateway | Context size/position summary before Talker dispatch |
 | `talker.first_output` | Gateway | Dispatch-to-first-TalkerOutput latency |
 | `talker.first_sentence` | Gateway | Dispatch-to-first-sentence latency |
-| `sandbox.exec.completed` | Supervisor | Sandbox backend, duration, exit/timeout/output size |
+| `tool.request.recorded` | Gateway | Persisted generation/request link and registration status, not authorization |
+| `sandbox.exec.completed` | Supervisor | Request/allocation IDs, backend, duration, exit/timeout/cancellation and output sizes |
 | `process.resource.sample` | Supervisor | Managed process CPU/RSS/virtual memory sample |
+
+The metrics snapshot includes the served `instance_id` and `session_id`.
+`sandbox.cancellations` is separate from `failures`; timeouts can also count as failures.
+Metrics are asynchronous best-effort counters, not an audit log. Inspector links
+the two tool events by request ID within the retained window, not arrival order.
+
+Both log and telemetry SSE streams use `id: <store-uuid>:<number>` and accept
+`Last-Event-ID`. A fresh connection or epoch mismatch sends a named `reset`
+event before the recent snapshot. A named `gap` reports missing retained history
+when a reader has fallen behind. Numeric HTTP `since` remains store-local.
+Reconnection does not recover data across Supervisor restarts. Verify by selecting
+a generation, disconnecting and reconnecting the stream, then restarting the
+Supervisor: unrelated scopes and duplicate rows must not appear.
 
 ## Local smoke test
 

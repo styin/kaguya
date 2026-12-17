@@ -400,6 +400,14 @@ impl SupervisorApp {
         self.sandbox.release(handle).await
     }
 
+    pub async fn cancel_sandbox_execution(
+        &self,
+        handle: &str,
+        request_id: &str,
+    ) -> anyhow::Result<()> {
+        self.sandbox.cancel(handle, request_id).await
+    }
+
     pub async fn start_process(&self, name: &str) -> anyhow::Result<()> {
         // A crashed Gateway cannot release its opaque handles. Clear stale
         // session resources before every initial start or restart.
