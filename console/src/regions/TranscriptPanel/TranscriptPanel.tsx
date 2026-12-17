@@ -3,7 +3,6 @@ import {
   actions,
   entryBody,
   entryKey,
-  selectTranscript,
   useStore,
 } from "../../store";
 import { TimelineStrip } from "./TimelineStrip";
@@ -11,11 +10,10 @@ import { TranscriptRow } from "./TranscriptRow";
 import "./transcriptpanel.css";
 
 export function TranscriptPanel() {
-  const events = useStore((s) => s.events);
+  const entries = useStore((s) => s.transcript);
   const selectedEntryId = useStore((s) => s.selectedEntryId);
   const searchQuery = useStore((s) => s.searchQuery);
 
-  const entries = useMemo(() => selectTranscript(events), [events]);
 
   const filtered = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();

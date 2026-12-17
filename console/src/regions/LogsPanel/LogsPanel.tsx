@@ -7,7 +7,6 @@ import { PromptBar } from "./PromptBar";
 import "./logspanel.css";
 
 const SCROLL_ANCHOR_PX = 24;
-const SOURCE_OPTS = ["all", "gateway", "talker", "llm_server"] as const;
 const LEVEL_OPTS = ["ALL", "INFO+", "WARN+", "ERROR"] as const;
 const STATS_WINDOW_MS = 60_000;
 
@@ -16,7 +15,8 @@ export function LogsPanel({ onSend }: { onSend: (msg: IngressMessage) => void })
   const logSrc = useStore((s) => s.logSrc);
   const logLvl = useStore((s) => s.logLvl);
 
-  const { logs, pause, paused, clear } = useLogStream();
+  const { logs, pause, paused, clear, status } = useLogStream();
+  const sources = useMemo(() => Array.from(new Set(["all", ...logs.map(e => e.source), logSrc])), [logs, logSrc]);
   const [filterText, setFilterText] = useState("");
 
   const { regex, regexValid } = useMemo(() => {
@@ -96,19 +96,11 @@ export function LogsPanel({ onSend }: { onSend: (msg: IngressMessage) => void })
     <div className="logspanel">
       <PromptBar onSend={onSend} />
       <div className="logs-toolbar">
-        <span className="logs-toolbar-label">Logs</span>
-        <div className="seg">
-          {SOURCE_OPTS.map((src) => (
-            <button
-              key={src}
-              type="button"
-              className={logSrc === src ? "on" : ""}
-              onClick={() => actions.setLogSrc(src)}
-            >
-              {src}
-            </button>
-          ))}
-        </div>
+        <span className="logs-toolbar-label">Logs {status}</span>
+        <select className="seg" aria-label="Log source" value={logSrc}
+          onChange={e => actions.setLogSrc(e.target.value)}>
+          {sources.map(src => <option key={src} value={src}>{src}</option>)}
+        </select>
         <div className="seg">
           {LEVEL_OPTS.map((lvl) => (
             <button
@@ -169,12 +161,14 @@ export function LogsPanel({ onSend }: { onSend: (msg: IngressMessage) => void })
 }
 
 function useLogStream(): {
+  status: string;
   logs: LogEntry[];
   paused: boolean;
   pause: () => void;
   clear: () => void;
 } {
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [status, setStatus] = useState("connecting");
   const [paused, setPaused] = useState(false);
   const pausedRef = useRef(false);
 
@@ -184,6 +178,10 @@ function useLogStream(): {
 
   useEffect(() => {
     const es = new EventSource("/api/logs/stream");
+    es.onopen = () => setStatus("");
+    es.onerror = () => setStatus("reconnecting");
+    es.addEventListener("reset", () => setLogs([]));
+    es.addEventListener("gap", () => setStatus("gap"));
     es.onmessage = (ev: MessageEvent) => {
       if (pausedRef.current) return;
       try {
@@ -203,6 +201,7 @@ function useLogStream(): {
 
   return {
     logs,
+    status,
     paused,
     pause: () => setPaused((p) => !p),
     clear: () => setLogs([]),

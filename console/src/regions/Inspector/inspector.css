@@ -5,6 +5,24 @@
   gap: 14px;
 }
 
+.runtime-monitor { padding-top: 0; font: 11px var(--font-mono); color: var(--ink-2); }
+.runtime-monitor .inspector-card { min-width: 0; }
+.runtime-heading, .runtime-monitor dl > div {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 6px;
+}
+.runtime-heading { margin-bottom: 10px; color: var(--ink); font: 13px var(--font-ui); }
+.runtime-monitor dl, .runtime-monitor dd { margin: 0; }
+.runtime-monitor dl > div { padding-top: 6px; }
+.runtime-monitor dd { color: var(--ink); text-align: right; font-variant-numeric: tabular-nums; }
+.runtime-monitor input {
+  width: 100%; box-sizing: border-box; padding: 6px; border: 1px solid var(--hairline);
+  border-radius: 5px; color: var(--ink); font: inherit; background: var(--panel);
+}
+.runtime-monitor details { border-top: 1px solid var(--hairline); margin-top: 8px; overflow-wrap: anywhere; line-height: 1.6; }
+.runtime-monitor summary { cursor: pointer; padding-top: 6px; color: var(--ink); }
+.runtime-monitor small { display: block; color: var(--ink-3); }
+.runtime-monitor [role=status] { padding: 5px 0; color: var(--ink); }
+
 .inspector-card {
   background: var(--panel-2);
   border: 1px solid var(--hairline);

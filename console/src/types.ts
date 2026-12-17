@@ -78,7 +78,7 @@ export type EgressMessage =
 //   `ws_in`  — browser RECEIVES
 //   `ws_out` — browser SENDS
 //
-// Semantic UI state derives from the WS event log via pure selectors in `store.ts`.
+// This bounded diagnostic log is independent of the transcript projection.
 // Microphone audio bypasses the event log.
 
 export type WsEvent =
@@ -87,7 +87,7 @@ export type WsEvent =
 
 // ─── Transcript projection (derived) ─────────────────────────────────
 //
-// Computed by `selectTranscript()` over server-authoritative `ws_in` events
+// Updated incrementally from server-authoritative `ws_in` events
 // (`transcript_replay`, `user_input`, `response_started`, `sentence`,
 // `emotion`, `response_complete`); `ws_out` text messages do not fabricate
 // unpersisted user rows.

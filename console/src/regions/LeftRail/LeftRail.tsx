@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { actions, useStore } from "../../store";
+import { sendControl } from "../../control";
 import type { AppStatusSnapshot, ProcessInfo } from "../../types";
 import { AudioStrip } from "./AudioStrip";
 import { ProcessCard } from "./ProcessCard";
@@ -9,7 +10,8 @@ const POLL_MS = 1000;
 
 export function LeftRail() {
   const micActive = useStore((s) => s.micActive);
-  const processes = useProcesses();
+  const { processes, stale } = useProcesses();
+  const controlError = useStore(s => s.controlError);
 
   return (
     <div className="leftrail">
@@ -40,6 +42,8 @@ export function LeftRail() {
         <span className="leftrail-count">{processes.length}</span>
       </div>
       <div className="process-list">
+        {stale && <div role="status">Supervisor unavailable. Process status may be stale.</div>}
+        {controlError && <div role="alert">{controlError}</div>}
         {processes.map((p) => (
           <ProcessCard key={p.name} info={p} onAction={processAction} />
         ))}
@@ -48,8 +52,9 @@ export function LeftRail() {
   );
 }
 
-function useProcesses(): ProcessInfo[] {
+function useProcesses() {
   const [list, setList] = useState<ProcessInfo[]>([]);
+  const [stale, setStale] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -57,29 +62,33 @@ function useProcesses(): ProcessInfo[] {
     async function poll() {
       try {
         const app = await fetchAppStatus();
-        if (alive) setList(app.processes);
+        if (alive) {
+          setList(app.processes);
+          setStale(false);
+        }
       } catch {
-        // Supervisor not ready: leave the last good list visible.
+        if (alive) setStale(true);
       }
+      if (alive) id = window.setTimeout(poll, POLL_MS);
     }
 
-    poll();
-    const id = setInterval(poll, POLL_MS);
+    let id: number;
+    void poll();
     return () => {
       alive = false;
-      clearInterval(id);
+      clearTimeout(id);
     };
   }, []);
 
-  return list;
+  return { processes: list, stale };
 }
 
 async function fetchAppStatus(): Promise<AppStatusSnapshot> {
-  const res = await fetch("/api/app/status");
+  const res = await fetch("/api/app/status", { signal: AbortSignal.timeout(POLL_MS) });
   if (!res.ok) throw new Error("app status unavailable");
   return res.json();
 }
 
 function processAction(name: string, action: "start" | "stop" | "restart"): void {
-  void fetch(`/api/process/${name}/${action}`, { method: "POST" });
+  void sendControl(`/api/process/${encodeURIComponent(name)}/${action}`, `${action} ${name}`);
 }

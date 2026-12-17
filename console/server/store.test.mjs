@@ -15,12 +15,63 @@ async function loadModule(relPath) {
   return import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString("base64")}`);
 }
 const store = await loadModule("../src/store.ts");
+const project = events => store.projectTranscript([], new Map(), events);
+const telemetry = await loadModule("../src/telemetry.ts");
+
+test("telemetry is bounded, scoped, deduplicated and correlated using opaque IDs", () => {
+  const scope = { instance_id: "i", session_id: "s" };
+  const event = telemetry.parseEvent(JSON.stringify({ ...scope, id: 1, timestamp: "now",
+    source: "gateway", kind: "rag.retrieve.completed", input_id: "input", fields: {} }));
+  const rows = telemetry.appendEvent([], event, 2, scope);
+  assert.equal(telemetry.appendEvent(rows, event, 2, scope), rows);
+  assert.equal(telemetry.appendEvent(rows, { ...event, id: 2, session_id: "other" }, 2, scope), rows);
+  const next = telemetry.appendEvent(rows, { ...event, id: 2 }, 2, scope);
+  assert.deepEqual(telemetry.appendEvent(next, { ...event, id: 3 }, 2, scope).map(e => e.id), [2, 3]);
+  assert.equal(telemetry.matchesEntry(event, { kind: "user", input_id: "input" }), true);
+  assert.equal(telemetry.matchesEntry(event, { kind: "assistant", generation_id: "g",
+    triggered_by: [{ id: "input" }] }), true);
+  assert.equal(telemetry.matchesEntry(event, { kind: "user", input_id: "different" }), false);
+  assert.throws(() => telemetry.parseEvent('{"id":1}'));
+  const sandbox = { ...event, kind: "sandbox.exec.completed", request_id: "req", input_id: undefined };
+  const link = { ...sandbox, kind: "tool.request.recorded", generation_id: "gen" };
+  assert.deepEqual(telemetry.relatedEvents([sandbox, event, link],
+    { kind: "assistant", generation_id: "gen", triggered_by: [] }), [sandbox, link]);
+});
+
+test("metrics distinguish no samples, zero latency, and real retrieval hit rate", () => {
+  const sample = { instance_id: "i", session_id: "s", total_events: 0,
+    rag: { hits: 0, retrievals: 0, last_duration_ms: null },
+    talker: { last_first_output_ms: 0, last_first_sentence_ms: null },
+    sandbox: { executions: 0, failures: 0, timeouts: 0, cancellations: 0, last_backend: null },
+    process: { samples: 0, last_total_cpu_percent: 0, last_total_rss_bytes: 0 } };
+  const labels = Object.fromEntries(telemetry.metricLabels(telemetry.parseMetrics(sample)));
+  assert.equal(labels["First output"], "0 ms");
+  assert.equal(labels["RAG hit rate"], "—");
+  sample.rag = { hits: 1, retrievals: 4, last_duration_ms: 10 };
+  assert.equal(Object.fromEntries(telemetry.metricLabels(sample))["RAG hit rate"], "25.0% · 1/4");
+  assert.throws(() => telemetry.parseMetrics({ ...sample, process: {} }));
+});
+
+test("control failures include HTTP 200 rejections and unconfirmed network outcomes", async t => {
+  const { sendControl } = await loadModule("../src/control.ts");
+  const request = t.mock.method(globalThis, "fetch", async () => Response.json({ ok: false }));
+  const results = [];
+  const send = () => sendControl("/api/app/start", "Start", msg => results.push(msg));
+  await send();
+  assert.match(results.at(-1), /rejected/);
+  request.mock.mockImplementation(async () => { throw Error("offline"); });
+  await send();
+  assert.match(results.at(-1), /Could not confirm/);
+  request.mock.mockImplementation(async () => Response.json({ ok: true }));
+  await send();
+  assert.equal(results.at(-1), null);
+});
 const { createWsClient } = await loadModule("../src/ws.ts");
 const incoming = (ts, event_type, data) => ({ kind: "ws_in", ts, msg: { event_type, data } });
 const outgoing = (ts, msg) => ({ kind: "ws_out", ts, msg });
 
 test("queued output stays associated with its originating generation", () => {
-  const entries = store.selectTranscript([
+  const entries = project([
     incoming(1, "response_started", { seq: 10, generation_id: "g1", triggered_by: [{ id: "inp_1", kind: "user_input" }] }),
     incoming(2, "response_started", { seq: 11, generation_id: "g2", triggered_by: [{ id: "inp_2", kind: "user_input" }] }),
     incoming(3, "sentence", { generation_id: "g1", text: "delayed g1" }),
@@ -48,7 +99,7 @@ test("queued output stays associated with its originating generation", () => {
 });
 
 test("user rows render strictly from server-echoed user_input and deduplicate by input_id", () => {
-  const entries = store.selectTranscript([
+  const entries = project([
     outgoing(1, { type: "text", content: "optimistic unpersisted", client_msg_id: "c1" }),
     incoming(2, "user_input", { seq: 1, input_id: "inp_1", text: "persisted typed", channel: "typed" }),
     incoming(3, "user_input", { seq: 1, input_id: "inp_1", text: "persisted typed", channel: "typed" }),
@@ -70,7 +121,7 @@ test("transcript_replay hydrates history and updates in-flight generations on re
     incoming(101, "response_started", { seq: 6, generation_id: "gen_6", triggered_by: [{ id: "inp_5", kind: "user_input" }] }),
     incoming(102, "sentence", { generation_id: "gen_6", text: "part 1" }),
   ];
-  assert.equal(store.selectReconnectSinceSeq(events, 6), 5);
+  assert.equal(store.selectReconnectSinceSeq(project(events), 6), 5);
 
   const afterReconnect = [
     ...events,
@@ -103,14 +154,14 @@ test("transcript_replay hydrates history and updates in-flight generations on re
       ],
     }),
   ];
-  const entries = store.selectTranscript(afterReconnect);
+  const entries = project(afterReconnect);
   assert.equal(entries.length, 3);
   assert.equal(entries[1].generation_id, "gen_6");
   assert.deepEqual(entries[1].completion, { outcome: "completed", completed_at: 150 });
   assert.equal(entries[1].emotion, "joy");
   assert.deepEqual(entries[1].sentences.map((s) => s.text), ["part 1 part 2"]);
   assert.deepEqual(entries[2].completion, { outcome: "abandoned", completed_at: 180 });
-  assert.equal(store.selectReconnectSinceSeq(afterReconnect, 7), 7);
+  assert.equal(store.selectReconnectSinceSeq(project(afterReconnect), 7), 7);
 });
 
 test("terminal replayed generations with null completed_at_ms stay terminal with null duration", () => {
@@ -144,20 +195,20 @@ test("terminal replayed generations with null completed_at_ms stay terminal with
     }),
   ];
 
-  const entries = store.selectTranscript(events);
+  const entries = project(events);
   assert.equal(entries.length, 2);
   assert.deepEqual(entries[0].completion, { outcome: "abandoned", completed_at: null });
   assert.deepEqual(entries[1].completion, { outcome: "failed", completed_at: null });
   assert.equal(store.generationDurationMs(entries[0]), null);
   assert.equal(store.generationDurationMs(entries[1]), null);
   assert.equal(store.selectStreamingGeneration(entries), null);
-  assert.equal(store.selectReconnectSinceSeq(events, 9), 9);
+  assert.equal(store.selectReconnectSinceSeq(project(events), 9), 9);
   assert.equal(store.entryKey(entries[0]), "assistant:gen_abandoned");
   assert.equal(store.entryBody(entries[1]), "partial");
 });
 
 test("response_complete reconciles missing pre-connect sentences and emotions without dropping full stream timestamps", () => {
-  const fullStream = store.selectTranscript([
+  const fullStream = project([
     incoming(10, "response_started", { seq: 1, generation_id: "g_full", triggered_by: [{ id: "inp_1", kind: "user_input" }] }),
     incoming(15, "sentence", { generation_id: "g_full", text: "One." }),
     incoming(25, "sentence", { generation_id: "g_full", text: "Two." }),
@@ -170,7 +221,7 @@ test("response_complete reconciles missing pre-connect sentences and emotions wi
   ]);
   assert.equal(fullStream[0].emotion, "calm");
 
-  const midConnect = store.selectTranscript([
+  const midConnect = project([
     incoming(100, "transcript_replay", {
       up_to_seq: 2,
       entries: [
@@ -290,7 +341,7 @@ test("reconnecting Console to a new session resets cursor to since_seq=0 and hyd
       onMessage: (msg) => store.actions.recordWsIn(msg),
       getSinceSeq: () => {
         const cur = store.getState();
-        return store.selectReconnectSinceSeq(cur.events, cur.lastSeq);
+        return store.selectReconnectSinceSeq(cur.transcript, cur.lastSeq);
       },
     });
 
@@ -308,12 +359,12 @@ test("reconnecting Console to a new session resets cursor to since_seq=0 and hyd
     assert.equal(FakeWebSocket.instances.length, 3);
     assert.equal(FakeWebSocket.instances[1].url, "ws://127.0.0.1:8080/ws?since_seq=10");
     assert.equal(FakeWebSocket.instances[2].url, "ws://127.0.0.1:8080/ws");
-    assert.equal(store.selectTranscript(store.getState().events).length, 2);
+    assert.equal(store.getState().transcript.length, 2);
     assert.equal(store.getState().lastSeq, 2);
 
     client.reconnect();
     await new Promise((r) => setTimeout(r, 20));
-    assert.equal(store.selectTranscript(store.getState().events).length, 2);
+    assert.equal(store.getState().transcript.length, 2);
     client.close();
 
     // Remounting a fresh WS client against the existing singleton store (e.g. StrictMode)
@@ -328,14 +379,14 @@ test("reconnecting Console to a new session resets cursor to since_seq=0 and hyd
       onMessage: (msg) => store.actions.recordWsIn(msg),
       getSinceSeq: () => {
         const cur = store.getState();
-        return store.selectReconnectSinceSeq(cur.events, cur.lastSeq);
+        return store.selectReconnectSinceSeq(cur.transcript, cur.lastSeq);
       },
     });
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(FakeWebSocket.instances[beforeRemount].url, "ws://127.0.0.1:8080/ws?since_seq=2");
     assert.equal(FakeWebSocket.instances[beforeRemount + 1].url, "ws://127.0.0.1:8080/ws");
-    assert.equal(store.selectTranscript(store.getState().events).length, 1);
-    assert.equal(store.selectTranscript(store.getState().events)[0].text, "back to A");
+    assert.equal(store.getState().transcript.length, 1);
+    assert.equal(store.getState().transcript[0].text, "back to A");
     remounted.close();
   } finally {
     globalThis.WebSocket = prevWs;
@@ -385,4 +436,25 @@ test("ws client ignores malformed JSON without swallowing onMessage errors", () 
   } finally {
     globalThis.WebSocket = prevWs;
   }
+});
+
+test("diagnostic ring rollover preserves hydrated history and unfinished generation cursor", async () => {
+  const { eventBufferCap } = (await loadModule("../src/config.ts")).config;
+  const receive = (event_type, data) => store.actions.recordWsIn({ event_type, data });
+  receive("session_init", { instance_id: "ins", session_id: "long" });
+  receive("transcript_replay", { up_to_seq: 12, entries: [
+    { kind: "user_input", seq: 10, input_id: "inp", text: "retained", channel: "typed", created_at_ms: 1 },
+    { kind: "generation", seq: 11, generation_id: "gen", content: null, triggered_by: [],
+      outcome: null, emotions: [], created_at_ms: 2, completed_at_ms: null },
+  ] });
+  for (let i = 0; i <= eventBufferCap; i++) receive("emotion", { generation_id: "gen", emotion: "calm" });
+  const snapshot = store.getState();
+  assert.equal(snapshot.events.length, eventBufferCap);
+  assert.equal(snapshot.transcript[0].text, "retained");
+  assert.equal(store.selectReconnectSinceSeq(snapshot.transcript, snapshot.lastSeq), 10);
+  receive("response_complete", { seq: 11, generation_id: "gen", outcome: "completed", content: "done" });
+  assert.equal(snapshot.transcript[1].completion, null);
+  assert.equal(store.selectReconnectSinceSeq(store.getState().transcript, 12), 12);
+  receive("session_init", { instance_id: "ins", session_id: "another" });
+  assert.deepEqual(store.getState().transcript, []);
 });

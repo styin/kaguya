@@ -5,6 +5,7 @@ import {
   useStore,
 } from "../../store";
 import "./topbar.css";
+import { sendControl } from "../../control";
 
 /**
  * Top bar.
@@ -65,7 +66,7 @@ export function TopBar({
       <button
         type="button"
         className="top-btn"
-        onClick={() => void fetch("/api/app/start", { method: "POST" })}
+        onClick={() => void sendControl("/api/app/start", "Start App")}
         title="Start the supervised app runtime"
       >
         Start App
@@ -73,7 +74,7 @@ export function TopBar({
       <button
         type="button"
         className="top-btn danger"
-        onClick={() => void fetch("/api/app/shutdown", { method: "POST" })}
+        onClick={() => void sendControl("/api/app/shutdown", "Shutdown")}
         title="Shutdown the supervised app runtime"
       >
         Shutdown

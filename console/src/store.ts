@@ -2,10 +2,8 @@ import { useSyncExternalStore } from "react";
 import { config } from "./config";
 import type {
   EgressMessage,
-  GenerationCompletion,
   GenerationEntry,
   IngressMessage,
-  InputEntry,
   SessionInitEvent,
   TranscriptEntry,
   WsEvent,
@@ -16,6 +14,7 @@ import type { WsStatus } from "./ws";
 
 export interface AppState {
   events: WsEvent[];
+  transcript: TranscriptEntry[];
   wsStatus: WsStatus;
   wsOpenedAt: number | null;
   session: { identity: SessionInitEvent["data"]; active: boolean } | null;
@@ -24,13 +23,15 @@ export interface AppState {
   selectedEntryId: string | null;
   logsCollapsed: boolean;
   searchQuery: string;
-  logSrc: "all" | "gateway" | "talker" | "llm_server";
+  logSrc: string;
   logLvl: "ALL" | "INFO+" | "WARN+" | "ERROR";
   micActive: boolean;
+  controlError: string | null;
 }
 
 const initial: AppState = {
   events: [],
+  transcript: [],
   wsStatus: "disconnected",
   wsOpenedAt: null,
   session: null,
@@ -41,6 +42,7 @@ const initial: AppState = {
   logSrc: "all",
   logLvl: "ALL",
   micActive: false,
+  controlError: null,
 };
 
 // ─── External store (useSyncExternalStore pattern) ───────────────────
@@ -51,6 +53,7 @@ const initial: AppState = {
 // replaced on append (no in-place mutation) for the same reason.
 
 let state: AppState = initial;
+const transcriptIndex = new Map<string, number>();
 const listeners = new Set<() => void>();
 
 function notify() {
@@ -111,11 +114,12 @@ export const actions = {
           prev.session_id !== msg.data.session_id);
       const baseEvents = sessionChanged ? [] : state.events;
       const baseLastSeq = sessionChanged ? 0 : state.lastSeq;
+      if (sessionChanged) transcriptIndex.clear();
       setState({
         events: pushRing(baseEvents, event),
         session: { identity: msg.data, active: true },
         lastSeq: baseLastSeq,
-        ...(sessionChanged ? { selectedEntryId: null } : {}),
+        ...(sessionChanged ? { selectedEntryId: null, transcript: [] } : {}),
       });
       return { sessionChanged };
     }
@@ -123,6 +127,7 @@ export const actions = {
     const nextSeq = Math.max(state.lastSeq, extractMessageSeq(msg));
     setState({
       events: pushRing(state.events, event),
+      transcript: projectTranscript(state.transcript, transcriptIndex, [event]),
       lastSeq: nextSeq,
     });
     return { sessionChanged: false };
@@ -149,150 +154,82 @@ export const actions = {
   setLogSrc(src: AppState["logSrc"]): void { setState({ logSrc: src }); },
   setLogLvl(lvl: AppState["logLvl"]): void { setState({ logLvl: lvl }); },
   setMicActive(v: boolean): void { setState({ micActive: v }); },
+  setControlError(controlError: string | null): void { setState({ controlError }); },
 };
 
 // ─── Selectors ───────────────────────────────────────────────────────
 //
-// Pure functions over `events`. Memoize at the call site when needed
-// (useMemo with `events` as the dep, since the array reference is
-// stable across renders that don't append).
-
-export function selectTranscript(events: WsEvent[]): TranscriptEntry[] {
-  const entries: TranscriptEntry[] = [];
-  const assistantById = new Map<string, GenerationEntry>();
-  const userById = new Map<string, InputEntry>();
-
+// Each snapshot owns its row array. The private index is updated only by the
+// store writer, so neither React nor reconnect depends on the debug ring.
+export function projectTranscript(
+  previous: TranscriptEntry[], index: Map<string, number>, events: WsEvent[],
+): TranscriptEntry[] {
+  let rows = previous;
+  function put(row: TranscriptEntry) {
+    if (rows === previous) rows = previous.slice();
+    const key = entryKey(row);
+    const position = index.get(key);
+    if (position === undefined) {
+      index.set(key, rows.length);
+      rows.push(row);
+    } else {
+      rows[position] = row;
+    }
+  }
+  function generation(id: string): GenerationEntry | undefined {
+    const pos = index.get("assistant:" + id);
+    const row = pos === undefined ? undefined : rows[pos];
+    return row?.kind === "assistant" ? row : undefined;
+  }
   for (const ev of events) {
     if (ev.kind !== "ws_in") continue;
     const m = ev.msg;
     switch (m.event_type) {
-      case "transcript_replay": {
+      case "transcript_replay":
         for (const item of m.data.entries) {
           if (item.kind === "user_input") {
-            if (!userById.has(item.input_id)) {
-              const entry: InputEntry = {
-                kind: "user",
-                input_id: item.input_id,
-                seq: item.seq,
-                ts: item.created_at_ms,
-                text: item.text,
-                channel: item.channel,
-              };
-              userById.set(item.input_id, entry);
-              entries.push(entry);
-            }
+            put({ kind: "user", seq: item.seq, input_id: item.input_id,
+              ts: item.created_at_ms, channel: item.channel, text: item.text });
           } else {
-            const completion: GenerationCompletion | null =
-              item.outcome !== null
-                ? { outcome: item.outcome, completed_at: item.completed_at_ms }
-                : null;
-            const sentences = item.content
-              ? [{ text: item.content, ts: item.completed_at_ms ?? item.created_at_ms }]
-              : [];
-            const emotion =
-              item.emotions.length > 0
-                ? item.emotions[item.emotions.length - 1]
-                : undefined;
-
-            const existing = assistantById.get(item.generation_id);
-            if (existing) {
-              existing.seq = item.seq;
-              existing.triggered_by = item.triggered_by;
-              existing.started_at = item.created_at_ms;
-              existing.completion = completion;
-              if (sentences.length > 0) {
-                existing.sentences = sentences;
-              }
-              if (emotion !== undefined) {
-                existing.emotion = emotion;
-              }
-            } else {
-              const entry: GenerationEntry = {
-                kind: "assistant",
-                seq: item.seq,
-                generation_id: item.generation_id,
-                triggered_by: item.triggered_by,
-                started_at: item.created_at_ms,
-                completion,
-                sentences,
-                ...(emotion !== undefined ? { emotion } : {}),
-              };
-              assistantById.set(item.generation_id, entry);
-              entries.push(entry);
-            }
+            const old = generation(item.generation_id);
+            put({ kind: "assistant", seq: item.seq, generation_id: item.generation_id,
+              triggered_by: item.triggered_by, started_at: item.created_at_ms,
+              completion: item.outcome === null ? null :
+                { outcome: item.outcome, completed_at: item.completed_at_ms },
+              sentences: item.content ? [{ text: item.content, ts: item.completed_at_ms ?? item.created_at_ms }]
+                : item.outcome === null ? old?.sentences ?? [] : [],
+              emotion: item.emotions[item.emotions.length - 1] ?? old?.emotion });
           }
         }
         break;
-      }
-      case "response_started": {
-        const existing = assistantById.get(m.data.generation_id);
-        if (existing) {
-          existing.seq = m.data.seq;
-          existing.triggered_by = m.data.triggered_by;
-        } else {
-          const entry: GenerationEntry = {
-            kind: "assistant",
-            seq: m.data.seq,
-            generation_id: m.data.generation_id,
-            triggered_by: m.data.triggered_by,
-            started_at: ev.ts,
-            completion: null,
-            sentences: [],
-          };
-          assistantById.set(m.data.generation_id, entry);
-          entries.push(entry);
-        }
+      case "user_input":
+        if (!index.has("user:" + m.data.input_id)) put({ kind: "user", ...m.data, ts: ev.ts });
         break;
-      }
-      case "sentence": {
-        // Preserve the validated output-envelope generation, including delayed output.
-        const open = assistantById.get(m.data.generation_id);
-        if (open) open.sentences.push({ text: m.data.text, ts: ev.ts });
+      case "response_started":
+        if (!generation(m.data.generation_id)) put({ kind: "assistant", ...m.data,
+          started_at: ev.ts, completion: null, sentences: [] });
         break;
-      }
-      case "emotion": {
-        const open = assistantById.get(m.data.generation_id);
-        if (open) open.emotion = m.data.emotion;
-        break;
-      }
+      case "sentence":
+      case "emotion":
       case "response_complete": {
-        const entry = assistantById.get(m.data.generation_id);
-        if (entry) {
-          entry.completion = {
-            outcome: m.data.outcome,
-            completed_at: ev.ts,
-          };
-          if (typeof m.data.content === "string" && m.data.content.trim().length > 0) {
-            const currentText = entry.sentences.map((s) => s.text).join(" ").trim();
-            if (currentText !== m.data.content.trim()) {
-              entry.sentences = [{ text: m.data.content, ts: ev.ts }];
-            }
-          }
-          if (Array.isArray(m.data.emotions) && m.data.emotions.length > 0) {
-            entry.emotion = m.data.emotions[m.data.emotions.length - 1];
-          }
-        }
-        break;
-      }
-      case "user_input": {
-        if (!userById.has(m.data.input_id)) {
-          const entry: InputEntry = {
-            kind: "user",
-            input_id: m.data.input_id,
-            seq: m.data.seq,
-            ts: ev.ts,
-            text: m.data.text,
-            channel: m.data.channel,
-          };
-          userById.set(m.data.input_id, entry);
-          entries.push(entry);
+        const row = generation(m.data.generation_id);
+        if (!row) break;
+        if (m.event_type === "sentence") {
+          put({ ...row, sentences: [...row.sentences, { text: m.data.text, ts: ev.ts }] });
+        } else if (m.event_type === "emotion") {
+          put({ ...row, emotion: m.data.emotion });
+        } else {
+          const { content, emotions, outcome } = m.data;
+          put({ ...row, completion: { outcome, completed_at: ev.ts },
+            sentences: content?.trim() && content.trim() !== entryBody(row).trim()
+              ? [{ text: content, ts: ev.ts }] : row.sentences,
+            emotion: emotions?.[emotions.length - 1] ?? row.emotion });
         }
         break;
       }
     }
   }
-
-  return entries;
+  return rows;
 }
 
 export function entryKey(entry: TranscriptEntry): string {
@@ -307,8 +244,7 @@ export function entryBody(entry: TranscriptEntry): string {
     : entry.text;
 }
 
-export function selectReconnectSinceSeq(events: WsEvent[], lastSeq: number): number {
-  const entries = selectTranscript(events);
+export function selectReconnectSinceSeq(entries: TranscriptEntry[], lastSeq: number): number {
   let minInFlightSeq: number | null = null;
   for (const entry of entries) {
     if (entry.kind === "assistant" && entry.completion === null && entry.seq > 0) {

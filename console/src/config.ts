@@ -1,5 +1,7 @@
 export const config = {
-  gatewayWsUrl: `ws://${window.location.host}/ws`,
+  gatewayWsUrl: `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}/ws`,
+  metricsPollMs: 3000,
+  telemetryBufferCap: 200,
   reconnectDelays: [0, 300, 1200, 2700, 4800, 7000],
   reconnectJitterMs: 1000,
 

@@ -101,7 +101,21 @@ passed all acceptance tests. Remaining work is assigned to the active stages.
 - Long awaits inside an event-loop branch can delay P0 processing despite biased selection → R0/R8.
 - MCP, `web_fetch`, `search_tools`, and a standalone TypeScript Toolkit are not implemented → R5 inventory decision and deferred scope.
 
-### 2.3 Current Validation (2026-10-28, Windows)
+### 2.3 Validation history
+
+Runtime base (2026-12-17, Windows, based on `session-2` at `33a6e09`):
+
+- `KAGUYA_REQUIRE_DOCKER=1 cargo test --workspace --all-features -- --test-threads=1`:
+  198 tests passed, including Gateway-to-Supervisor STOP propagation, scoped
+  cancel-before-execute, sibling independence, release during execution,
+  ordered telemetry and SSE resume/reset. Native, Windows Job Object and Docker
+  ran; Linux Bubblewrap and macOS were not exercised.
+- Console: 20 Node tests and TypeScript/Vite production build passed,
+  including #87 rollover, session switching, correlation and control errors.
+  Browser interaction, real voice/model integration and the remaining R7
+  features are not certified by these checks.
+
+Baseline (2026-10-28, Windows):
 
 The repository cleanup and Listener/approval contract follow-up passed these
 local checks. The unchanged Console retains its initial audit results:
@@ -380,7 +394,8 @@ recovery. A failed connection is not automatically a completed or failed task.
 - [ ] Separate task records and coordination from `clients/reasoner.rs`; keep connection/protocol handling in the client.
 - [ ] Persist required task metadata, progress/result references and terminal outcomes; define reconstruction after Gateway/Supervisor/backend loss.
 - [ ] Correlate and order provider events, handle duplicates/late events, and prevent completed/cancelled tasks from being accidentally revived.
-- [ ] Separate cancel-one-task, stop-active-work, and application shutdown behavior; connect them to provider cancellation and Supervisor resource cleanup, including an explicit Supervisor sandbox execution-cancel endpoint so `P0 STOP` and task cancellation terminate running sandbox child processes rather than only dropping Gateway's HTTP wait.
+- [x] R3 prerequisite: Gateway tool cancellation sends a scoped [execution-cancel RPC](sandbox-backend-deployment-testing.md#execution-cancellation) to Supervisor. STOP suppresses tool continuation; release drains active executions before scratch cleanup.
+- [ ] Map individual task/run cancellation to its request IDs, separately from stop-active-work and shutdown. Coordinate provider cancellation and recovery without confusing a reusable allocation with a task.
 - [ ] Expose task lists/status/results and narration inputs through explicit APIs/events.
 - [ ] Define how approval waiting and workspace changes interact with running tasks; defer allocation mechanics to R5.
 
@@ -473,15 +488,16 @@ with accurate backend state and a complete voice path.
 **Existing substrate:** React/Vite regions, event-derived transcript views, WebSocket
 reconnect, process controls and log streaming. Retain these where useful.
 
-- [ ] Render authoritative session identity and durable history; resume after browser reload/reconnect without fabricated IDs, duplicated entries or dependence on an ephemeral event ring.
+- [x] R7 base: project authoritative replay and live rows independently of the debug ring (#87); reset on scope switch and rewind unfinished generations on reconnect.
+- [ ] Validate browser reload and reconnect with long histories on supported hosts.
 - [ ] Add task status/progress/results and task-specific cancellation, clearly distinguished from process controls and application shutdown.
 - [ ] Add workspace association/status controls and lifecycle operations supported by R4.
 - [ ] Add effective-policy visibility and approval interaction, including pending/expired/cancelled requests and backend-confirmed outcomes.
 - [ ] Expose provider readiness, execution-binding state and relevant errors; keep credentials and backend implementation details out of ordinary user flows.
 - [ ] Complete Talker TTS audio transport to Gateway and browser playback. Preserve raw-byte transport and Gateway's no-decoding invariant; align PCM/Opus contracts explicitly.
 - [ ] Validate microphone input, playback, interruption/muting (including confirmed-spoken playback-boundary accounting across VAD barge-in, `P0 STOP`, and preemption) and codec/sample-rate configuration across the complete path. Resolve open-mic/PTT behavior before adding a PTT control.
-- [ ] Connect useful Supervisor telemetry/metrics and correlation to the existing inspector/log views; retain observable task/generation identity across reconnects.
-- [ ] Handle rejected/failed control requests and stale/disconnected process data visibly; derive source filters from actual runtime sources where appropriate.
+- [x] R7 base: scoped metrics, recent correlated events, log source discovery, SSE reconnect/reset, process status staleness and control rejection feedback.
+- [ ] Connect R3 task/run views and validate browser-level recovery and control interactions.
 - [ ] Update `console/README.md`, endpoint spec and message types to match the actual React regions, Rust Supervisor/proxy ownership and new APIs.
 - [ ] Complete layout, keyboard/accessibility, loading/empty/error states and browser-level interaction verification; add meaningful UI/protocol tests and Console CI coverage.
 
