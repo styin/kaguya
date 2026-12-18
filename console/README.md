@@ -53,8 +53,9 @@ Supervisor's resolved plan. Structured `[...command]` descriptors in
 
 ## State and UI
 
-`src/store.ts` stores a capped semantic WebSocket event log and derives assistant
-rows with pure selectors. `generation_id` identifies a Talker dispatch; sentence,
+`src/store.ts` incrementally projects server replay and live rows into the current
+session transcript. The bounded WebSocket debug ring is separate: its eviction
+cannot erase hydrated rows or change reconnect cursors. `generation_id` identifies a Talker dispatch; sentence,
 emotion and completion events update that generation only. Unknown IDs cannot
 attach output to another open row. User rows come from persisted `user_input` events (`voice` or `typed`) echoed
 by Gateway. Session bootstrap supplies the configured `instance_id` and
@@ -70,12 +71,16 @@ measurements.
 | TopBar | Version, session identity, WebSocket state/uptime, event counts, reconnect and app controls |
 | LeftRail | Microphone meter/toggle and Supervisor-managed process cards |
 | TranscriptPanel | User and Talker timeline, transcript search, generation status and sentence counts |
-| Inspector | Live/latest response or selected generation identity, duration and sentence timestamps |
+| Inspector | Live/latest response or selected entry, scoped Supervisor metrics and recent correlated events |
 | LogsPanel | Supervisor SSE logs, source/level/regex filters, pause, clear, save and collapse |
 
-Log levels are parsed from text and are best effort. Buffers and retry settings
-live in `src/config.ts`; state is ephemeral. The Console has no durable session
-replay or task/approval authority.
+Log levels are best effort. The Inspector reads `/api/telemetry/stream` and
+`/api/metrics/snapshot`. Adjust `telemetryBufferCap` (200 recent events) and
+`metricsPollMs` (3000 ms) in `src/config.ts`. Search by source, kind or ID;
+select a transcript row for matching events. Metrics cover Supervisor uptime,
+not the selected generation. First output is a semantic output, not token TTFT.
+Process cards mark stale data and show rejected or unconfirmed control actions.
+The Gateway owns session replay. Diagnostic windows are not durable history.
 
 ## Source Layout
 
@@ -90,7 +95,7 @@ replay or task/approval authority.
 ## Remaining Work
 
 R1-R6 establish the state, policy and execution contracts that the R7 views will
-consume. Remaining Console work includes transcript recovery, task/workspace and
+consume. Remaining Console work includes browser-level recovery validation, task/workspace and
 approval surfaces, Talker-to-browser speech transport, authoritative structured
 logs, device selection and validated lifecycle error reporting. Debug
 instrumentation can be added with a concrete requirement and a complete wire

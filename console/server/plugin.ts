@@ -209,6 +209,8 @@ function proxyToSupervisor(
     res.end(JSON.stringify({ ok: false, error: err.message }));
   });
 
+  // Propagate browser disconnects so reconnects do not leak SSE listeners.
+  res.once("close", () => proxyReq.destroy());
   req.pipe(proxyReq);
 }
 

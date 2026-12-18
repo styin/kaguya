@@ -92,8 +92,39 @@ async fn run_contract(name: &str, cfg: SandboxConfig) {
     timeout_returns_promptly(&mgr, name).await;
     blocked_stdin_respects_timeout(&mgr, name).await;
     allocation_filesystem_contract(&mgr, name).await;
+    cancellation_preserves_sibling(&mgr, name).await;
 
     mgr.shutdown().await;
+}
+
+async fn cancellation_preserves_sibling(mgr: &SandboxManager, name: &str) {
+    use tokio_util::sync::CancellationToken;
+    let allocation = uuid::Uuid::new_v4().to_string();
+    mgr.acquire(&allocation).await.unwrap();
+    let token = CancellationToken::new();
+    let args = r#"{"language":"python","code":"import pathlib,time; pathlib.Path('started').touch(); time.sleep(1.5); pathlib.Path('orphan').touch(); time.sleep(30)"}"#;
+    let running = mgr.exec_result_with_cancel(&allocation, args, token.clone());
+    let sibling = async {
+        loop {
+            let probe = mgr.exec_result_from_json(&allocation,
+                r#"{"language":"python","code":"import pathlib; print(pathlib.Path('started').exists())"}"#).await;
+            if probe.stdout.trim() == "True" {
+                break;
+            }
+            assert_eq!(probe.exit_code, 0, "{probe:?}");
+        }
+        token.cancel();
+    };
+    let (result, _) = tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::join!(running, sibling)
+    })
+    .await
+    .expect("backend failed to start or cancel");
+    assert!(result.cancelled && !result.timed_out, "{name}: {result:?}");
+    let probe = mgr.exec_result_from_json(&allocation,
+        r#"{"language":"python","code":"import pathlib,time; time.sleep(1.6); print(pathlib.Path('started').exists(), pathlib.Path('orphan').exists())"}"#).await;
+    assert_eq!(probe.stdout.trim(), "True False", "{name}: {probe:?}");
+    mgr.cleanup(&allocation).await;
 }
 
 async fn blocked_stdin_respects_timeout(mgr: &SandboxManager, name: &str) {

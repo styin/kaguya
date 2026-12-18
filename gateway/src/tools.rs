@@ -133,29 +133,18 @@ impl ToolRegistry {
             );
             self.tasks
                 .spawn(format!("tool_dispatch:{tool_name}"), async move {
-                    let content = tokio::select! {
-                        biased;
-                        _ = child.cancelled() => {
-                            debug!(request_id = %request_id, tool = "sandbox_exec", "sandbox tool cancelled");
-                            return;
+                    let content = match sandbox {
+                        Some(sb) => {
+                            sb.exec_cancellable(&request_id, &args_json, child.clone())
+                                .await
                         }
-                        result = async {
-                            match sandbox {
-                                Some(sb) => sb.exec_from_json(&request_id, &args_json).await,
-                                None => sandbox_error_json("sandbox disabled"),
-                            }
-                        } => result,
+                        None => sandbox_error_json("sandbox disabled"),
                     };
-                    if child.is_cancelled() {
-                        return;
+                    tokio::select! {
+                        biased;
+                        _ = child.cancelled() => {},
+                        _ = p3_tx.send(InputEvent::ToolResult { request_id, tool_name, content }) => {},
                     }
-                    let _ = p3_tx
-                        .send(InputEvent::ToolResult {
-                            request_id,
-                            tool_name,
-                            content,
-                        })
-                        .await;
                 });
             return;
         }
@@ -220,6 +209,7 @@ fn sandbox_error_json(error: impl Into<String>) -> String {
         "stderr": "",
         "exit_code": -1,
         "timed_out": false,
+        "cancelled": false,
         "truncated": false,
         "error": error.into(),
     })
@@ -376,6 +366,7 @@ mod tests {
             scope,
         )
         .unwrap();
+        let mut events = supervisor.telemetry().subscribe();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server_task = tokio::spawn(async move {
@@ -422,6 +413,26 @@ mod tests {
             "{content}"
         );
 
+        let (cancel_tx, mut cancel_rx) = mpsc::channel(1);
+        tools.dispatch("stop-me".into(), "sandbox_exec".into(),
+            r#"{"language":"python","code":"import time; open('running','w').close(); time.sleep(30)"}"#.into(), cancel_tx);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let result = sandbox.exec_from_json(&uuid::Uuid::new_v4().to_string(),
+                    r#"{"language":"python","code":"import os; print(os.path.exists('running'))"}"#).await;
+                if result.contains("True") { break; }
+            }
+            tools.cancel_all();
+            while let Ok(event) = events.recv().await {
+                if event.request_id.as_deref() == Some("stop-me") && event.kind == "sandbox.exec.completed" {
+                    assert_eq!(event.fields["cancelled"], true);
+                    assert_eq!(event.fields["timed_out"], false);
+                    assert!(cancel_rx.recv().await.is_none(), "STOP must suppress P3 continuation");
+                    return;
+                }
+            }
+            panic!("missing terminal sandbox telemetry");
+        }).await.expect("STOP did not reach Supervisor");
         sandbox.release().await;
         server_task.abort();
     }

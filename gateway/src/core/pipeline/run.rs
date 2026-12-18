@@ -260,14 +260,20 @@ pub async fn run(
                             )
                             .await
                         {
-                            Ok((req, _)) => handlers::handle_tool_request(
-                                &session,
-                                generation_id,
-                                &tr.tool_name,
-                                &req.id,
-                                &tr.args_json,
-                                tool_exists,
-                            ),
+                            Ok((req, _)) => {
+                                telemetry.emit(
+                                    "tool.request.recorded",
+                                    TelemetryCorrelation {
+                                        generation_id: Some(generation_id.to_string()),
+                                        request_id: Some(req.id.clone()),
+                                        ..Default::default()
+                                    },
+                                    serde_json::json!({ "registered": tool_exists }),
+                                );
+                                handlers::handle_tool_request(
+                                    &session, generation_id, &tr.tool_name, &req.id, &tr.args_json, tool_exists,
+                                )
+                            }
                             Err(error) => {
                                 error!(%generation_id, tool = %tr.tool_name, %error, "failed to persist tool_request; rejecting tool dispatch");
                                 continue;

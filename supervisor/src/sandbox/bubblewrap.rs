@@ -119,15 +119,28 @@ impl SandboxBackend for BubblewrapBackend {
             .arg("--")
             .arg(interp)
             .arg(format!("/home/sandbox/{script}"))
+            .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let result = match cmd.spawn() {
-            Ok(child) => {
-                run_spawned(child, req.stdin, req.timeout, req.max_output_bytes, || {}).await
+        let result = if req.cancel.is_cancelled() {
+            ExecResult::cancelled()
+        } else {
+            match cmd.spawn() {
+                Ok(child) => {
+                    run_spawned(
+                        child,
+                        req.stdin,
+                        req.timeout,
+                        req.max_output_bytes,
+                        req.cancel,
+                        || {},
+                    )
+                    .await
+                }
+                Err(e) => ExecResult::backend_error(format!("bwrap spawn: {e}")),
             }
-            Err(e) => ExecResult::backend_error(format!("bwrap spawn: {e}")),
         };
         // Best-effort remove the transient runner script; user-created files stay.
         let _ = tokio::fs::remove_file(dir.join(&script)).await;

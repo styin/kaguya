@@ -277,3 +277,23 @@ across backends or a universally strongest option. Provider ownership, current
 backend support, and resource defaults belong in the
 [implementation plan](docs/implementation-plan-v0.1.0.md) and
 [runtime configuration](config/kaguya.runtime.toml).
+
+## REF-027 — Resuming ephemeral diagnostic streams
+
+**Question:** How should a browser distinguish missed events from a restarted
+producer? The [HTML EventSource standard](https://html.spec.whatwg.org/multipage/server-sent-events.html#the-last-event-id-header)
+defines the reconnect header and string event IDs, not retention or durable
+delivery. Kaguya combines a store epoch and local cursor for diagnostics.
+This lets the client reset on a new producer without interpreting that reset
+as a change of conversation. SQLite transcript recovery remains independent.
+
+## REF-028 — Cancellation within a shared Docker allocation
+
+**Question:** How can one invocation stop without destroying sibling work?
+[Docker exec](https://docs.docker.com/reference/cli/docker/container/exec/)
+exposes an interactive input channel for a process inside a running container.
+[Python subprocess](https://docs.python.org/3/library/subprocess.html#subprocess.Popen)
+documents creating a new POSIX session. Kaguya uses an in-container runner
+and the input channel to stop the specific child group on cancellation.
+Neither facility guarantees that killing a local CLI terminates remote work,
+or that descendants deliberately leaving the group are contained.

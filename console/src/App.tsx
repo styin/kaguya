@@ -10,8 +10,8 @@ import { TopBar } from "./regions/TopBar/TopBar";
 import { LogsPanel } from "./regions/LogsPanel/LogsPanel";
 import "./App.css";
 
-// Conversation state derives from the semantic event log. Microphone audio
-// bypasses that log and streams directly to Gateway.
+// Gateway echoes and replay feed the session projection independently of
+// diagnostic retention. Microphone audio streams directly to Gateway.
 
 export default function App() {
   const micActive = useStore((s) => s.micActive);
@@ -41,7 +41,7 @@ export default function App() {
       onMessage: handleMessage,
       getSinceSeq: () => {
         const current = getState();
-        return selectReconnectSinceSeq(current.events, current.lastSeq);
+        return selectReconnectSinceSeq(current.transcript, current.lastSeq);
       },
     });
     wsRef.current = client;

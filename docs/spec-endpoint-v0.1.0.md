@@ -21,6 +21,7 @@ Supervisor through Vite's development proxy for process controls and logs.
 | `/runtime/status` | Gateway | Instance/session identity and capability lifecycle snapshot consumed by Supervisor |
 | `/api/app/*`, `/api/process/*` | Rust Supervisor, through Console proxy | Application and process lifecycle/status (`kaguya_app` group card plus per-process controls) |
 | `/api/logs/stream` | Rust Supervisor, through Console proxy | Captured process logs over SSE |
+| `/api/telemetry/stream`, `/api/metrics/snapshot` | Rust Supervisor, through Console proxy | Recent scoped events and aggregate runtime counters |
 
 Gateway serves its development endpoint with the `dev-console` Cargo feature.
 The Console does not implement a separate debug WebSocket. Gateway remains the
@@ -129,8 +130,10 @@ on the voice-service host. A Talker-to-browser speech transport remains R7 work.
 ## 5. Console State and Presentation
 
 The Console uses React with a small external store in `console/src/store.ts`.
-Semantic state derives from a capped WebSocket event log. Microphone audio
-bypasses that log. Session identity is stored separately from capped event history.
+An indexed session projection merges replay and live rows by server identity,
+independent of the capped WebSocket diagnostic ring. A scope switch resets the
+projection and cursor. Reconnect rewinds to before the earliest unfinished
+generation. Microphone audio bypasses both stores.
 
 Rows are labelled as entries in the Transcript UI. Assistant rows represent individual Talker
 generations, while user rows represent voice transcripts or typed input. These
@@ -138,7 +141,8 @@ rows do not define a durable turn model (conversational "turn" is deprecated).
 
 The current regions are TopBar, LeftRail, TranscriptPanel, Inspector and LogsPanel.
 They display connection state, generation transcripts, microphone activity,
-process controls, and captured stdout/stderr. Tool and Reasoner views are deferred. Log-level filtering parses text and is best effort; log
+process controls, captured stdout/stderr, Supervisor runtime metrics and correlated
+diagnostics. Full tool and Reasoner views are deferred. Log-level filtering parses text and is best effort; log
 entries do not currently have an authoritative structured level field.
 
 Buffers, retry delays and jitter live in `console/src/config.ts`. UI layout state

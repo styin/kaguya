@@ -5,6 +5,7 @@
 //! Backend choice and lifecycle remain in Supervisor.
 
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use kaguya_protocol::proto;
@@ -139,10 +140,24 @@ impl SandboxClient {
     }
 
     pub async fn exec_from_json(&self, request_id: &str, args_json: &str) -> String {
+        self.exec_cancellable(request_id, args_json, CancellationToken::new())
+            .await
+    }
+
+    pub async fn exec_cancellable(
+        &self,
+        request_id: &str,
+        args_json: &str,
+        cancel: CancellationToken,
+    ) -> String {
         if !self.enabled {
             return error_json("sandbox provider is unavailable");
         }
 
+        if cancel.is_cancelled() {
+            return cancelled_json();
+        }
+        // Finish acquiring the lease even on STOP so it can be released.
         let handle = match self.ensure_handle().await {
             Ok(handle) => handle,
             Err(error) => return error_json(error),
@@ -153,7 +168,7 @@ impl SandboxClient {
             backend = self.backend.as_deref().unwrap_or("unknown"),
             "forwarding sandbox execution to Supervisor"
         );
-        let response = self
+        let execute = self
             .http
             .post(format!("{}/api/sandbox/{handle}/execute", self.base_url))
             .json(&ExecuteRequest {
@@ -162,8 +177,18 @@ impl SandboxClient {
                 request_id,
                 args_json,
             })
-            .send()
-            .await;
+            .send();
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                if let Err(error) = self.cancel_execution(&handle, request_id).await {
+                    warn!(%request_id, %error, "Supervisor did not confirm sandbox cancellation");
+                    return error_json(error.to_string());
+                }
+                return cancelled_json();
+            }
+            response = execute => response,
+        };
 
         match response {
             Ok(response) => match response.error_for_status() {
@@ -175,6 +200,31 @@ impl SandboxClient {
             },
             Err(error) => error_json(format!("Supervisor execution request failed: {error}")),
         }
+    }
+
+    async fn cancel_execution(&self, handle: &str, request_id: &str) -> anyhow::Result<()> {
+        let reply = self
+            .http
+            .post(format!("{}/api/sandbox/{handle}/cancel", self.base_url))
+            .timeout(STATUS_REQUEST_TIMEOUT)
+            .json(&serde_json::json!({
+                "instance_id": self.scope.instance_id().to_string(),
+                "session_id": self.scope.session_id().to_string(),
+                "request_id": request_id,
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<ReleaseResponse>()
+            .await?;
+        anyhow::ensure!(
+            reply.ok,
+            "{}",
+            reply
+                .error
+                .unwrap_or_else(|| "cancellation rejected".into())
+        );
+        Ok(())
     }
 
     pub async fn release(&self) {
@@ -258,12 +308,19 @@ impl SandboxClient {
     }
 }
 
+fn cancelled_json() -> String {
+    serde_json::json!({"stdout":"","stderr":"","exit_code":-1,"timed_out":false,
+        "cancelled":true,"truncated":false,"error":null})
+    .to_string()
+}
+
 fn error_json(error: impl Into<String>) -> String {
     serde_json::json!({
         "stdout": "",
         "stderr": "",
         "exit_code": -1,
         "timed_out": false,
+        "cancelled": false,
         "truncated": false,
         "error": error.into(),
     })

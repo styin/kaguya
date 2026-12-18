@@ -1,14 +1,15 @@
 import { useMemo } from "react";
-import { entryKey, selectStreamingGeneration, selectTranscript, useStore } from "../../store";
+import { entryKey, selectStreamingGeneration, useStore } from "../../store";
 import { LiveMonitor } from "./LiveMonitor";
 import { EntryDetail } from "./EntryDetail";
+import { RuntimeMonitor } from "./RuntimeMonitor";
 import "./inspector.css";
 
 export function Inspector() {
-  const events = useStore((s) => s.events);
+  const entries = useStore((s) => s.transcript);
   const selectedEntryId = useStore((s) => s.selectedEntryId);
+  const session = useStore(s => s.session?.identity);
 
-  const entries = useMemo(() => selectTranscript(events), [events]);
   const streaming = useMemo(() => selectStreamingGeneration(entries), [entries]);
   const latest = useMemo(() => {
     for (let i = entries.length - 1; i >= 0; i--) {
@@ -23,7 +24,8 @@ export function Inspector() {
     [entries, selectedEntryId],
   );
 
-  return selected
-    ? <EntryDetail entry={selected} />
-    : <LiveMonitor streaming={streaming} latest={latest} />;
+  return <>
+    {selected ? <EntryDetail entry={selected} /> : <LiveMonitor streaming={streaming} latest={latest} />}
+    <RuntimeMonitor key={session?.instance_id + ":" + session?.session_id} selected={selected} />
+  </>;
 }

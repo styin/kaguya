@@ -50,6 +50,7 @@ pub fn router(app: SupervisorApp) -> Router {
         .route("/api/sandbox/status", get(sandbox_status))
         .route("/api/sandbox/acquire", post(sandbox_acquire))
         .route("/api/sandbox/:handle/execute", post(sandbox_execute))
+        .route("/api/sandbox/:handle/cancel", post(sandbox_cancel))
         .route("/api/sandbox/:handle", delete(sandbox_release))
         .route("/api/logs", get(logs_since))
         .route("/api/logs/stream", get(logs_stream))
@@ -184,6 +185,29 @@ struct SandboxReleaseRequest {
     session_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SandboxCancelRequest {
+    instance_id: String,
+    session_id: String,
+    request_id: String,
+}
+
+async fn sandbox_cancel(
+    State(app): State<SupervisorApp>,
+    Path(handle): Path<String>,
+    Json(request): Json<SandboxCancelRequest>,
+) -> Json<ActionResult> {
+    let result = match app.require_scope(&request.instance_id, &request.session_id) {
+        Ok(()) => {
+            app.cancel_sandbox_execution(&handle, &request.request_id)
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    Json(action_result(result))
+}
+
 async fn sandbox_release(
     State(app): State<SupervisorApp>,
     Path(handle): Path<String>,
@@ -203,34 +227,62 @@ async fn logs_since(
     Json(app.logs().since(query.since.unwrap_or(0)))
 }
 
-async fn logs_stream(
-    State(app): State<SupervisorApp>,
+// Numbering restarts with each in-memory store. A reconnect to another
+// Supervisor must not silently skip new records with overlapping numeric IDs.
+fn stream_with_replay<T: Clone + serde::Serialize + Send + 'static>(
+    headers: axum::http::HeaderMap,
+    epoch: uuid::Uuid,
+    mut rx: tokio::sync::broadcast::Receiver<T>,
+    since: impl Fn(u64) -> Vec<T> + Send + 'static,
+    id: impl Fn(&T) -> u64 + Send + 'static,
 ) -> Sse<impl futures_core::Stream<Item = Result<Event, Infallible>>> {
-    let logs = app.logs();
-    let backlog = logs.since(0);
-    let mut rx = logs.subscribe();
-
+    let mut cursor = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(':'))
+        .filter(|(prefix, _)| uuid::Uuid::parse_str(prefix).ok() == Some(epoch))
+        .and_then(|(_, id)| id.parse::<u64>().ok())
+        .unwrap_or(0);
+    // Subscribe before reading the snapshot; drop overlapping live copies.
+    let mut pending = since(cursor);
     let stream = stream! {
-        for entry in backlog {
-            if let Ok(data) = serde_json::to_string(&entry) {
-                yield Ok(Event::default().data(data));
-            }
+        if cursor == 0 {
+            yield Ok(Event::default().event("reset").id(format!("{epoch}:0")).data("reset"));
         }
-
         loop {
-            match rx.recv().await {
-                Ok(entry) => {
-                    if let Ok(data) = serde_json::to_string(&entry) {
-                        yield Ok(Event::default().data(data));
-                    }
+            for entry in pending {
+                let next = id(&entry);
+                if next <= cursor { continue; }
+                if cursor != 0 && next > cursor + 1 {
+                    yield Ok(Event::default().event("gap").data((next - cursor - 1).to_string()));
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                if let Ok(data) = serde_json::to_string(&entry) {
+                    cursor = next;
+                    yield Ok(Event::default().id(format!("{epoch}:{cursor}")).data(data));
+                }
             }
+            pending = match rx.recv().await {
+                Ok(entry) => vec![entry],
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => since(cursor),
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
         }
     };
+    Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default())
+}
 
-    Sse::new(stream)
+async fn logs_stream(
+    State(app): State<SupervisorApp>,
+    headers: axum::http::HeaderMap,
+) -> Sse<impl futures_core::Stream<Item = Result<Event, Infallible>>> {
+    let store = app.logs();
+    stream_with_replay(
+        headers,
+        store.stream_id,
+        store.subscribe(),
+        move |cursor| store.since(cursor),
+        |entry: &crate::logs::LogEntry| entry.id,
+    )
 }
 
 async fn telemetry_ingest(
@@ -264,36 +316,32 @@ async fn telemetry_since(
 
 async fn telemetry_stream(
     State(app): State<SupervisorApp>,
+    headers: axum::http::HeaderMap,
 ) -> Sse<impl futures_core::Stream<Item = Result<Event, Infallible>>> {
-    let telemetry = app.telemetry();
-    let backlog = telemetry.since(0);
-    let mut rx = telemetry.subscribe();
-
-    let stream = stream! {
-        for entry in backlog {
-            if let Ok(data) = serde_json::to_string(&entry) {
-                yield Ok(Event::default().data(data));
-            }
-        }
-
-        loop {
-            match rx.recv().await {
-                Ok(entry) => {
-                    if let Ok(data) = serde_json::to_string(&entry) {
-                        yield Ok(Event::default().data(data));
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    };
-
-    Sse::new(stream)
+    let store = app.telemetry();
+    stream_with_replay(
+        headers,
+        store.stream_id,
+        store.subscribe(),
+        move |cursor| store.since(cursor),
+        |entry: &crate::telemetry::TelemetryEvent| entry.id,
+    )
 }
 
 async fn metrics_snapshot(State(app): State<SupervisorApp>) -> impl IntoResponse {
-    Json(app.telemetry().metrics())
+    #[derive(serde::Serialize)]
+    struct Snapshot {
+        instance_id: String,
+        session_id: String,
+        #[serde(flatten)]
+        metrics: crate::telemetry::TelemetryMetrics,
+    }
+    let scope = app.scope();
+    Json(Snapshot {
+        instance_id: scope.instance_id().to_string(),
+        session_id: scope.session_id().to_string(),
+        metrics: app.telemetry().metrics(),
+    })
 }
 
 #[derive(serde::Serialize)]
@@ -411,6 +459,24 @@ mod tests {
             .unwrap();
         assert_eq!(rejected_release["ok"], false);
 
+        for (instance, expected) in [
+            (&other_instance, false),
+            (&instance_id, true),
+            (&instance_id, true),
+        ] {
+            let reply: serde_json::Value = client.post(format!("{base}/api/sandbox/{handle}/cancel"))
+                .json(&serde_json::json!({"instance_id":instance, "session_id":session_id, "request_id":"early"}))
+                .send().await.unwrap().json().await.unwrap();
+            assert_eq!(reply["ok"], expected);
+        }
+        let late: serde_json::Value = client.post(format!("{base}/api/sandbox/{handle}/execute"))
+            .json(&serde_json::json!({"instance_id":instance_id, "session_id":session_id, "request_id":"early",
+                "args_json":r#"{"language":"python","code":"raise AssertionError()"}"#}))
+            .send().await.unwrap().json().await.unwrap();
+        let late: serde_json::Value =
+            serde_json::from_str(late["content"].as_str().unwrap()).unwrap();
+        assert_eq!(late["cancelled"], true);
+
         let executed: serde_json::Value = client
             .post(format!("{base}/api/sandbox/{handle}/execute"))
             .json(&serde_json::json!({
@@ -444,6 +510,81 @@ mod tests {
             .unwrap();
         assert_eq!(released["ok"], true);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_resumes_in_order_and_resets_on_a_different_epoch() {
+        let app = test_app();
+        let logs = app.logs();
+        let hub = app.telemetry();
+        let scope = app.scope();
+        let publish = || {
+            logs.push("gateway", "stdout", "test");
+            hub.emit(
+                "gateway",
+                "test.event",
+                crate::telemetry::TelemetryCorrelation::for_scope(scope),
+                serde_json::json!({}),
+            );
+        };
+        publish();
+        publish();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router(app)).await.unwrap() });
+        let client = reqwest::Client::new();
+        for (path, epoch) in [("logs", logs.stream_id), ("telemetry", hub.stream_id)] {
+            let url = format!("http://{addr}/api/{path}/stream");
+            let mut response = client
+                .get(&url)
+                .header("Last-Event-ID", format!("{epoch}:1"))
+                .send()
+                .await
+                .unwrap();
+            let mut buffer = String::new();
+            let next = read_event(&mut response, &mut buffer).await;
+            assert!(next.contains(&format!("id: {epoch}:2")), "{next}");
+            if path == "logs" {
+                logs.push("gateway", "stdout", "third");
+            } else {
+                hub.emit(
+                    "gateway",
+                    "third",
+                    crate::telemetry::TelemetryCorrelation::for_scope(scope),
+                    serde_json::json!({}),
+                );
+            }
+            let live = read_event(&mut response, &mut buffer).await;
+            assert!(live.contains(&format!("id: {epoch}:3")), "{live}");
+            let mut fresh = client
+                .get(&url)
+                .header("Last-Event-ID", format!("{}:2", uuid::Uuid::new_v4()))
+                .send()
+                .await
+                .unwrap();
+            buffer.clear();
+            assert!(read_event(&mut fresh, &mut buffer)
+                .await
+                .contains("event: reset"));
+            assert!(read_event(&mut fresh, &mut buffer)
+                .await
+                .contains(&format!("id: {epoch}:1")));
+        }
+        server.abort();
+    }
+
+    async fn read_event(response: &mut reqwest::Response, buffer: &mut String) -> String {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(end) = buffer.find("\n\n") {
+                    return buffer.drain(..end + 2).collect();
+                }
+                let chunk = response.chunk().await.unwrap().expect("stream closed");
+                buffer.push_str(&String::from_utf8_lossy(&chunk));
+            }
+        })
+        .await
+        .expect("SSE deadline")
     }
 
     #[tokio::test]
@@ -542,6 +683,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(metrics["total_events"], 1);
+        assert_eq!(metrics["instance_id"], instance_id);
+        assert_eq!(metrics["session_id"], session_id);
         assert!(metrics.get("totalEvents").is_none());
         assert_eq!(metrics["rag"]["retrievals"], 1);
         assert_eq!(metrics["rag"]["hits"], 1);

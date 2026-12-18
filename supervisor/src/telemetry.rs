@@ -107,6 +107,7 @@ pub struct TalkerMetrics {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SandboxMetrics {
     pub executions: u64,
+    pub cancellations: u64,
     pub timeouts: u64,
     pub failures: u64,
     pub total_duration_ms: u64,
@@ -131,6 +132,7 @@ pub struct TelemetryHub {
     entries: Arc<Mutex<VecDeque<TelemetryEvent>>>,
     metrics: Arc<Mutex<TelemetryMetrics>>,
     next_id: Arc<AtomicU64>,
+    pub(crate) stream_id: uuid::Uuid,
     tx: broadcast::Sender<TelemetryEvent>,
     agg_tx: mpsc::Sender<TelemetryEvent>,
 }
@@ -154,6 +156,7 @@ impl TelemetryHub {
             entries: Arc::new(Mutex::new(VecDeque::new())),
             metrics,
             next_id: Arc::new(AtomicU64::new(1)),
+            stream_id: uuid::Uuid::new_v4(),
             tx,
             agg_tx,
         }
@@ -183,6 +186,8 @@ impl TelemetryHub {
         correlation: TelemetryCorrelation,
         fields: serde_json::Value,
     ) -> TelemetryEvent {
+        // Publish in cursor order even with concurrent producers.
+        let mut entries = self.entries.lock().expect("telemetry lock poisoned");
         let event = TelemetryEvent {
             id: self.next_id.fetch_add(1, Ordering::SeqCst),
             timestamp: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
@@ -198,12 +203,9 @@ impl TelemetryHub {
             fields,
         };
 
-        {
-            let mut entries = self.entries.lock().expect("telemetry lock poisoned");
-            entries.push_back(event.clone());
-            while entries.len() > MAX_TELEMETRY_EVENTS {
-                entries.pop_front();
-            }
+        entries.push_back(event.clone());
+        while entries.len() > MAX_TELEMETRY_EVENTS {
+            entries.pop_front();
         }
 
         let _ = self.tx.send(event.clone());
@@ -306,7 +308,9 @@ fn update_sandbox_metrics(metrics: &mut SandboxMetrics, fields: &serde_json::Val
         .get("exit_code")
         .and_then(|value| value.as_i64())
         .unwrap_or(0);
-    if exit_code != 0 || fields.get("error").is_some_and(|value| !value.is_null()) {
+    if fields.get("cancelled").and_then(|v| v.as_bool()) == Some(true) {
+        metrics.cancellations += 1;
+    } else if exit_code != 0 || fields.get("error").is_some_and(|value| !value.is_null()) {
         metrics.failures += 1;
     }
     if let Some(ms) = field_u64(fields, "duration_ms") {
@@ -357,6 +361,35 @@ fn field_u64(fields: &serde_json::Value, key: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrent_events_share_cursor_order_and_cancellation_is_not_failure() {
+        let hub = TelemetryHub::new();
+        let mut receiver = hub.subscribe();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let hub = hub.clone();
+                scope.spawn(move || {
+                    for _ in 0..16 {
+                        hub.emit(
+                            "supervisor",
+                            "sandbox.exec.completed",
+                            TelemetryCorrelation::default(),
+                            serde_json::json!({"cancelled":true, "exit_code":-1}),
+                        );
+                    }
+                });
+            }
+        });
+        let mut metrics = TelemetryMetrics::default();
+        for (index, event) in hub.since(0).iter().enumerate() {
+            assert_eq!(event.id, index as u64 + 1);
+            assert_eq!(receiver.try_recv().unwrap().id, event.id);
+            update_metrics(&mut metrics, event);
+        }
+        assert_eq!(metrics.sandbox.cancellations, 64);
+        assert_eq!(metrics.sandbox.failures, 0);
+    }
 
     #[tokio::test]
     async fn hub_stores_streams_and_aggregates_events() {
