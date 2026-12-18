@@ -12,7 +12,7 @@ path = "src/main.rs"
 kaguya-protocol = { path = "../protocol" }
 tokio = { version = "1", features = ["full"] }
 tonic = "0.12"
-prost = "0.13"
+prost = "0.14"
 tokio-stream = { version = "0.1", features = ["net"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 axum = { version = "0.7", features = ["ws"] }

@@ -10,7 +10,7 @@ license = "AGPL-3.0-only"
 
 [dependencies]
 anyhow = "1"
-prost = "0.13"
+prost = "0.14"
 tonic = "0.12"
 uuid = "1"
 
