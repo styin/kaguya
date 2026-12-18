@@ -4,10 +4,12 @@ import type { IngressMessage, EgressMessage } from "./types";
 export type WsStatus = "connecting" | "connected" | "disconnected";
 
 const CLOSE_SUPERSEDED = 4001;
+const CLOSE_LAGGED = 1013;
 
 export type WsCallbacks = {
   onStatus: (status: WsStatus) => void;
-  onMessage: (msg: EgressMessage) => void;
+  onMessage: (msg: EgressMessage) => { sessionChanged?: boolean } | void;
+  getSinceSeq: () => number;
 };
 
 export function createWsClient(callbacks: WsCallbacks) {
@@ -28,30 +30,46 @@ export function createWsClient(callbacks: WsCallbacks) {
     cancelPending();
     // Close any existing connection before opening a new one
     if (ws) {
+      ws.onmessage = null;
       ws.onclose = null;
+      ws.onerror = null;
       ws.close();
       ws = null;
     }
     callbacks.onStatus("connecting");
-    ws = new WebSocket(config.gatewayWsUrl);
-    ws.binaryType = "arraybuffer";
+    const url = new URL(config.gatewayWsUrl);
+    const sinceSeq = callbacks.getSinceSeq();
+    if (sinceSeq > 0) {
+      url.searchParams.set("since_seq", String(sinceSeq));
+    }
+    const socket = new WebSocket(url.toString());
+    const connectedSinceSeq = sinceSeq;
+    ws = socket;
+    socket.binaryType = "arraybuffer";
 
-    ws.onopen = () => {
+    socket.onopen = () => {
+      if (socket !== ws) return;
       attempt = 0;
       callbacks.onStatus("connected");
     };
 
-    ws.onmessage = (ev: MessageEvent) => {
-      if (typeof ev.data !== "string") return;
+    socket.onmessage = (ev: MessageEvent) => {
+      if (socket !== ws || typeof ev.data !== "string") return;
+      let msg: EgressMessage;
       try {
-        const msg = JSON.parse(ev.data as string) as EgressMessage;
-        callbacks.onMessage(msg);
+        msg = JSON.parse(ev.data as string) as EgressMessage;
       } catch {
         // ignore malformed JSON
+        return;
+      }
+      const result = callbacks.onMessage(msg);
+      if (result?.sessionChanged && connectedSinceSeq > 0) {
+        reconnect();
       }
     };
 
-    ws.onclose = (ev: CloseEvent) => {
+    socket.onclose = (ev: CloseEvent) => {
+      if (socket !== ws) return;
       ws = null;
       callbacks.onStatus("disconnected");
       if (ev.code === CLOSE_SUPERSEDED) {
@@ -59,11 +77,15 @@ export function createWsClient(callbacks: WsCallbacks) {
         cancelPending();
         return;
       }
+      if (ev.code === CLOSE_LAGGED) {
+        attempt = 0;
+      }
       scheduleReconnect();
     };
 
-    ws.onerror = () => {
-      ws?.close();
+    socket.onerror = () => {
+      if (socket !== ws) return;
+      socket.close();
     };
   }
 
@@ -102,7 +124,9 @@ export function createWsClient(callbacks: WsCallbacks) {
     closed = true;
     cancelPending();
     if (ws) {
+      ws.onmessage = null;
       ws.onclose = null;
+      ws.onerror = null;
       ws.close();
       ws = null;
     }

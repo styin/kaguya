@@ -29,7 +29,7 @@
   padding: 8px 0;
 }
 
-/* ─── Live monitor: streaming-turn card ─── */
+/* ─── Live monitor: streaming-generation card ─── */
 .live-card-header {
   display: flex;
   align-items: center;
@@ -70,8 +70,8 @@
   animation: skel-shimmer 1.6s linear infinite;
 }
 
-/* ─── Turn detail ─── */
-.turn-detail-header {
+/* ─── Entry detail ─── */
+.entry-detail-header {
   display: grid;
   grid-template-columns: 1fr auto;
   gap: 6px 12px;
@@ -79,14 +79,14 @@
   margin-bottom: 8px;
 }
 
-.turn-detail-id {
+.entry-detail-id {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--ink-2);
   word-break: break-all;
 }
 
-.turn-detail-meta {
+.entry-detail-meta {
   font-family: var(--font-mono);
   font-size: 10px;
   color: var(--ink-4);

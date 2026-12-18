@@ -1,4 +1,4 @@
-"""voice/turn_detector.py — Rule-based end-of-turn detection.
+"""voice/endpointing.py — Rule-based utterance endpointing.
 
 Phase 1 logic (~50-100 lines). Two thresholds (both configurable):
   - SYNTAX_SILENCE_THRESHOLD_MS (default 300ms): entry point to the ambiguous zone.
@@ -15,7 +15,7 @@ Logic (see REF-004):
 
 Known limitation: slow speakers who pause > 800ms mid-sentence receive a
 final_transcript for the partial utterance. This is a Phase 1 limitation;
-Phase 2 replaces this with the LiveKit learned turn detection model (see REF-004).
+Phase 2 replaces this with a learned endpointing model (e.g. LiveKit turn detector, see REF-004).
 """
 
 import re
@@ -31,7 +31,7 @@ _TERMINAL_PUNCT = re.compile(r"[.?!]\s*$")
 # dangling conjunctions, prepositions, articles at end of buffer.
 # NOTE: English-only. These regexes are meaningless for non-English languages.
 # If whisper_language is changed, these patterns should be replaced or disabled.
-# Phase 2's learned turn detection model removes this limitation entirely.
+# Phase 2's learned endpointing model removes this limitation entirely.
 _INCOMPLETE_ENDINGS = re.compile(
     r"\b(and|but|or|so|yet|the|a|an|of|in|on|at|to|for|with|by|from|that|which|who|"
     r"because|although|if|when|while|as|than|though|unless|until|since|after|before|"
@@ -40,7 +40,7 @@ _INCOMPLETE_ENDINGS = re.compile(
 )
 
 
-class TurnDetector:
+class Endpointer:
     """Tracks partial transcript + silence duration; decides when to emit final_transcript.
 
     Silence is measured from the VAD stop event (not from the last partial update),

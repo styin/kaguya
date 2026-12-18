@@ -31,12 +31,14 @@ An end-to-end telemetry test should prove four things:
 4. The HTTP snapshot, SSE stream, and metrics snapshot expose the event and
    derived counters to clients.
 
-Useful correlation fields:
+Useful correlation fields (`snake_case`):
 
-- `instance_id` / `session_id`: the configured pair; serialized as `instanceId` / `sessionId` in the HTTP telemetry envelope.
-- `generation_id`: the Talker generation, serialized as `generationId` when applicable.
-- `request_id`: the tool call, serialized as `requestId` when applicable.
-- `allocation_id`: the sandbox allocation, serialized as `allocationId` when applicable.
+- `instance_id` / `session_id`: the configured pair in the HTTP telemetry envelope.
+- `input_id`: the triggering `user_input` record ID when applicable (`rag.retrieve.completed`).
+- `generation_id`: the Talker generation when applicable (`talker.dispatch.started` also records `trigger_ids` inside `fields`).
+- `request_id`: the tool call when applicable.
+- `task_id`: the delegated Reasoner task when applicable.
+- `allocation_id`: the sandbox allocation when applicable.
 - `tool`, `backend`, `handle`: operation-specific log/event fields.
 
 Gateway telemetry ingress requires its configured instance/session pair. Missing
@@ -102,31 +104,31 @@ Then trigger a sandbox execution through the Supervisor control plane:
 ```powershell
 $base = "http://127.0.0.1:3001"
 $runtimeConfig = (Resolve-Path config/kaguya.local.toml).Path
-$deployment = cargo run --quiet --manifest-path gateway/Cargo.toml -- `
+$deployment = cargo run --quiet --manifest-path supervisor/Cargo.toml -- `
   show-config --runtime-config $runtimeConfig | ConvertFrom-Json
-if ($LASTEXITCODE -ne 0) { throw "Gateway deployment validation failed" }
+if ($LASTEXITCODE -ne 0) { throw "Supervisor deployment validation failed" }
 $instanceId = $deployment.instance.instance_id
 $sessionId = $deployment.instance.default_session_id
 $acquireBody = @{
-  instanceId = $instanceId
-  sessionId = $sessionId
-  allocationId = [guid]::NewGuid().ToString()
+  instance_id = $instanceId
+  session_id = $sessionId
+  allocation_id = [guid]::NewGuid().ToString()
 } | ConvertTo-Json -Compress
 $acquired = Invoke-RestMethod "$base/api/sandbox/acquire" `
   -Method POST -ContentType "application/json" -Body $acquireBody
 if (-not $acquired.handle) { throw $acquired.error }
 
 $body = @{
-  instanceId = $instanceId
-  sessionId = $sessionId
-  requestId = [guid]::NewGuid().ToString()
-  argsJson = '{"language":"python","code":"print(\"telemetry-smoke-ok\")"}'
+  instance_id = $instanceId
+  session_id = $sessionId
+  request_id = [guid]::NewGuid().ToString()
+  args_json = '{"language":"python","code":"print(\"telemetry-smoke-ok\")"}'
 } | ConvertTo-Json -Compress
 $executed = Invoke-RestMethod "$base/api/sandbox/$($acquired.handle)/execute" `
   -Method POST -ContentType "application/json" -Body $body
 $executed.content | ConvertFrom-Json
 
-$releaseBody = @{ instanceId = $instanceId; sessionId = $sessionId } | ConvertTo-Json -Compress
+$releaseBody = @{ instance_id = $instanceId; session_id = $sessionId } | ConvertTo-Json -Compress
 Invoke-RestMethod "$base/api/sandbox/$($acquired.handle)" `
   -Method DELETE -ContentType "application/json" -Body $releaseBody
 ```
@@ -140,8 +142,8 @@ Expected result:
 - `/api/metrics/snapshot` increments `sandbox.executions`;
 - after app processes are started, `/api/telemetry/events` includes
   `process.resource.sample` events for managed PIDs;
-- `/api/metrics/snapshot` exposes `process.lastTotalRssBytes`,
-  `process.lastTotalCpuPercent`, and process RSS peaks;
+- `/api/metrics/snapshot` exposes `process.last_total_rss_bytes`,
+  `process.last_total_cpu_percent`, and process RSS peaks;
 - log entries include a `level` field when the line contains a recognizable
   level token such as `INFO`, `WARN`, `WARNING`, `ERROR`, `DEBUG`, or `TRACE`.
 
@@ -192,8 +194,8 @@ curl.exe -N http://127.0.0.1:3001/api/logs/stream
 When a `sandbox_exec` tool request is triggered by Gateway, the log stream
 should show the same `request_id` at Gateway dispatch and
 the matching `handle`/`backend` at sandbox execution. Raw telemetry adds the
-configured `instanceId`/`sessionId`, the execution's `requestId` and `allocationId`,
-and (for generation/RAG events) `generationId` where applicable. There is no
+configured `instance_id`/`session_id`, the execution's `request_id` and `allocation_id`,
+and (for generation/RAG events) `generation_id` where applicable. There is no
 separate conversation identity or duplicate session alias.
 
 The telemetry stream should also show:
@@ -218,11 +220,12 @@ protobuf payloads do not repeat it. The Console associates those events with
 that generation, including delayed
 output, and does not append unknown/missing references to an unrelated response.
 
-For a manual Console check, start a second generation while output from the first
-is still queued. Sentence/emotion events must retain the first generation's ID.
-This checks provenance and display association; it does not establish a new
-stale-event rejection or cancellation policy. `/ws/debug` and generation snapshot
-inspection remain deferred.
+For a manual Console check, inspect events carrying distinct `generation_id`
+values: Console associates sentence/emotion events with their originating
+generation and rejects unknown references, while Gateway drops late
+`TalkerOutput` events for superseded generations and targets `BargeIn` to the
+active generation. `/ws/debug` and generation snapshot inspection remain
+deferred.
 
 ## Automated checks
 

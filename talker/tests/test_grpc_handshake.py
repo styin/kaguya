@@ -387,9 +387,11 @@ async def test_talker_rejects_missing_misordered_or_duplicate_start(
                 async for _ in call:
                     pass
             assert error.value.code() == grpc.StatusCode.INVALID_ARGUMENT
-            if mode != "duplicate-start":
+            if mode == "duplicate-start":
+                speaker.stop.assert_called_once()
+            else:
                 speaker.reset.assert_not_called()
-            speaker.stop.assert_not_called()
+                speaker.stop.assert_not_called()
     finally:
         await servicer.close()
         await server.stop(grace=0.5)

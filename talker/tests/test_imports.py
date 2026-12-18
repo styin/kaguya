@@ -1,7 +1,7 @@
 """Smoke test: verify all written modules import and instantiate correctly.
 
 Run from talker/: python -m pytest tests/test_imports.py -v
-Requires: pydantic-settings, opuslib, grpcio. Proto stubs are committed — grpcio-tools
+Requires: pydantic, opuslib, grpcio. Proto stubs are committed — grpcio-tools
 not needed to run tests. Does NOT require RealtimeSTT, RealtimeTTS, or llama.cpp.
 """
 
@@ -19,87 +19,87 @@ def test_config_defaults():
     assert c.listener_audio_port == 50056
 
 
-def test_turn_detector_instantiates():
+def test_endpointer_instantiates():
     from config import TalkerConfig
-    from voice.turn_detector import TurnDetector
+    from voice.endpointing import Endpointer
 
-    td = TurnDetector(TalkerConfig())
-    assert td._silence_ms == 800
-    assert td._syntax_ms == 300
+    ep = Endpointer(TalkerConfig())
+    assert ep._silence_ms == 800
+    assert ep._syntax_ms == 300
 
 
-def test_turn_detector_no_emit_before_vad_stop():
+def test_endpointer_no_emit_before_vad_stop():
     from config import TalkerConfig
-    from voice.turn_detector import TurnDetector
+    from voice.endpointing import Endpointer
 
-    td = TurnDetector(TalkerConfig())
-    td.on_speech_start()
+    ep = Endpointer(TalkerConfig())
+    ep.on_speech_start()
     # No vad_stop yet — should never emit regardless of text
-    result = td.on_partial("Hello, how are you?")
+    result = ep.on_partial("Hello, how are you?")
     assert result is None
 
 
-def test_turn_detector_emits_after_vad_stop_complete_sentence():
+def test_endpointer_emits_after_vad_stop_complete_sentence():
     import time
 
     from config import TalkerConfig
-    from voice.turn_detector import TurnDetector
+    from voice.endpointing import Endpointer
 
     cfg = TalkerConfig()
-    td = TurnDetector(cfg)
-    td.on_speech_start()
-    td.on_vad_stop()
+    ep = Endpointer(cfg)
+    ep.on_speech_start()
+    ep.on_vad_stop()
 
     # Simulate 400ms silence (above 300ms syntax threshold)
-    td._vad_stop_ts = time.monotonic() - 0.4
+    ep._vad_stop_ts = time.monotonic() - 0.4
 
-    result = td.on_partial("Hello, how are you?")
+    result = ep.on_partial("Hello, how are you?")
     assert result == "Hello, how are you?"
 
 
-def test_turn_detector_waits_for_incomplete_sentence():
+def test_endpointer_waits_for_incomplete_sentence():
     import time
 
     from config import TalkerConfig
-    from voice.turn_detector import TurnDetector
+    from voice.endpointing import Endpointer
 
-    td = TurnDetector(TalkerConfig())
-    td.on_speech_start()
-    td.on_vad_stop()
+    ep = Endpointer(TalkerConfig())
+    ep.on_speech_start()
+    ep.on_vad_stop()
 
     # 400ms silence — in ambiguous zone, but sentence is incomplete (ends with "and")
-    td._vad_stop_ts = time.monotonic() - 0.4
+    ep._vad_stop_ts = time.monotonic() - 0.4
 
-    result = td.on_partial("I want to go and")
+    result = ep.on_partial("I want to go and")
     assert result is None
 
 
-def test_turn_detector_unconditional_emit_at_800ms():
+def test_endpointer_unconditional_emit_at_800ms():
     import time
 
     from config import TalkerConfig
-    from voice.turn_detector import TurnDetector
+    from voice.endpointing import Endpointer
 
-    td = TurnDetector(TalkerConfig())
-    td.on_speech_start()
-    td.on_vad_stop()
+    ep = Endpointer(TalkerConfig())
+    ep.on_speech_start()
+    ep.on_vad_stop()
 
     # Simulate 900ms silence — above unconditional threshold
-    td._vad_stop_ts = time.monotonic() - 0.9
+    ep._vad_stop_ts = time.monotonic() - 0.9
 
-    result = td.on_silence_tick(td.utterance_epoch)
+    result = ep.on_silence_tick(ep.utterance_epoch)
     assert (
         result is None
     )  # buffer is empty — on_silence_tick guards with `not self._buffer`
 
     # Now with buffer populated
-    td2 = TurnDetector(TalkerConfig())
-    td2.on_speech_start()
-    td2._buffer = "I want to go and"
-    td2.on_vad_stop()
-    td2._vad_stop_ts = time.monotonic() - 0.9
+    ep2 = Endpointer(TalkerConfig())
+    ep2.on_speech_start()
+    ep2._buffer = "I want to go and"
+    ep2.on_vad_stop()
+    ep2._vad_stop_ts = time.monotonic() - 0.9
 
-    result2 = td2.on_silence_tick(td2.utterance_epoch)
+    result2 = ep2.on_silence_tick(ep2.utterance_epoch)
     assert result2 == "I want to go and"
 
 

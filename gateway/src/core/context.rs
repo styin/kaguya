@@ -4,39 +4,37 @@
 //! `GenerationStart`. Speculative prefill reads fresh post-response history
 //! asynchronously, but carries no synthetic generation or triggering input.
 
-use crate::core::history::History;
+use crate::capabilities::RetrievedMemory;
 use crate::core::types::ActiveTask;
-use crate::proto;
+use crate::storage::events::EventStore;
 use crate::tools::ToolRegistry;
+use kaguya_protocol::proto;
 
-/// Read the prompt snapshot after post-response history/persona updates.
+/// Read the prompt snapshot after post-response persistence/persona updates.
 /// Pre-fetching it before those executor actions would omit the response
 /// that just completed.
 pub async fn for_prefill(
-    history: &History,
-    memory_md: &str,
+    events: &EventStore,
     tools: &ToolRegistry,
     active_tasks: &[ActiveTask],
-) -> proto::PromptContext {
-    prompt_from_data(
-        history.recent().await,
-        memory_md,
+) -> anyhow::Result<proto::PromptContext> {
+    let history = events.recent_for_prompt(None).await?;
+    Ok(prompt_from_data(
+        history,
         vec![],
         tools.definitions(),
         active_tasks,
-    )
+    ))
 }
 
 fn prompt_from_data(
     history: Vec<proto::ChatMessage>,
-    memory_md: &str,
     retrieval_results: Vec<proto::RetrievalResult>,
     tools: Vec<proto::ToolDefinition>,
     active_tasks: &[ActiveTask],
 ) -> proto::PromptContext {
     proto::PromptContext {
         history,
-        memory_contents: memory_md.into(),
         tools,
         active_tasks: active_tasks
             .iter()
@@ -69,14 +67,17 @@ pub fn assemble_from_data(
     generation_id: &str,
     user_input: &str,
     history: Vec<proto::ChatMessage>,
-    memory_md: &str,
-    retrieval_results: Vec<proto::RetrievalResult>,
+    retrieval_results: &[RetrievedMemory],
     tools: Vec<proto::ToolDefinition>,
     active_tasks: &[ActiveTask],
 ) -> proto::GenerationStart {
+    let proto_retrieval = retrieval_results
+        .iter()
+        .map(RetrievedMemory::to_proto)
+        .collect();
     generation(
         generation_id,
-        prompt_from_data(history, memory_md, retrieval_results, tools, active_tasks),
+        prompt_from_data(history, proto_retrieval, tools, active_tasks),
         proto::generation_start::Trigger::UserInput(proto::UserInput {
             text: user_input.into(),
         }),
@@ -89,13 +90,12 @@ pub fn with_tool_result_from_data(
     request_id: &str,
     content: &str,
     history: Vec<proto::ChatMessage>,
-    memory_md: &str,
     tools: Vec<proto::ToolDefinition>,
     active_tasks: &[ActiveTask],
 ) -> proto::GenerationStart {
     generation(
         generation_id,
-        prompt_from_data(history, memory_md, vec![], tools, active_tasks),
+        prompt_from_data(history, vec![], tools, active_tasks),
         proto::generation_start::Trigger::ToolResult(proto::ToolResult {
             request_id: request_id.into(),
             content: content.into(),
@@ -109,13 +109,12 @@ pub fn with_reasoner_result_from_data(
     task_id: &str,
     result: &str,
     history: Vec<proto::ChatMessage>,
-    memory_md: &str,
     tools: Vec<proto::ToolDefinition>,
     active_tasks: &[ActiveTask],
 ) -> proto::GenerationStart {
     generation(
         generation_id,
-        prompt_from_data(history, memory_md, vec![], tools, active_tasks),
+        prompt_from_data(history, vec![], tools, active_tasks),
         proto::generation_start::Trigger::ReasonerResult(proto::ReasonerResult {
             task_id: task_id.into(),
             summary: result.into(),
@@ -128,13 +127,12 @@ pub fn with_reasoner_failure_from_data(
     generation_id: &str,
     failure: proto::ReasonerFailure,
     history: Vec<proto::ChatMessage>,
-    memory_md: &str,
     tools: Vec<proto::ToolDefinition>,
     active_tasks: &[ActiveTask],
 ) -> proto::GenerationStart {
     generation(
         generation_id,
-        prompt_from_data(history, memory_md, vec![], tools, active_tasks),
+        prompt_from_data(history, vec![], tools, active_tasks),
         proto::generation_start::Trigger::ReasonerFailure(failure),
     )
 }
@@ -144,12 +142,11 @@ pub fn for_silence_from_data(
     generation_id: &str,
     duration: std::time::Duration,
     history: Vec<proto::ChatMessage>,
-    memory_md: &str,
     tools: Vec<proto::ToolDefinition>,
 ) -> proto::GenerationStart {
     generation(
         generation_id,
-        prompt_from_data(history, memory_md, vec![], tools, &[]),
+        prompt_from_data(history, vec![], tools, &[]),
         proto::generation_start::Trigger::Silence(proto::SilenceTrigger {
             duration_ms: duration.as_millis().min(u64::MAX as u128) as u64,
         }),
@@ -163,11 +160,10 @@ pub fn for_narration_from_data(
     task_id: &str,
     step: &str,
     history: Vec<proto::ChatMessage>,
-    memory_md: &str,
 ) -> proto::GenerationStart {
     generation(
         generation_id,
-        prompt_from_data(history, memory_md, vec![], vec![], &[]),
+        prompt_from_data(history, vec![], vec![], &[]),
         proto::generation_start::Trigger::ReasonerProgress(proto::ReasonerProgress {
             task_id: task_id.into(),
             description: step.into(),
@@ -185,24 +181,23 @@ mod tests {
             role: proto::Role::User as i32,
             content: "earlier input".into(),
             name: String::new(),
-            timestamp_ms: 1,
         }];
-        let retrieval = vec![proto::RetrievalResult {
+        let retrieval = vec![RetrievedMemory {
             id: "memory-1".into(),
             content: "relevant fact".into(),
-            source: "bm25".into(),
+            retriever: "bm25".into(),
             score: 0.5,
         }];
         let tasks = vec![ActiveTask {
             task_id: "task-1".into(),
+            generation_id: "gen-1".into(),
             description: "research".into(),
         }];
         let start = assemble_from_data(
             "generation-1",
             "new question",
             history.clone(),
-            "# Memory",
-            retrieval.clone(),
+            &retrieval,
             vec![],
             &tasks,
         );
@@ -213,8 +208,13 @@ mod tests {
             if text == "new question"));
         let prompt = start.prompt_context.unwrap();
         assert_eq!(prompt.history, history);
-        assert_eq!(prompt.memory_contents, "# Memory");
-        assert_eq!(prompt.retrieval_results, retrieval);
+        assert_eq!(
+            prompt.retrieval_results,
+            vec![proto::RetrievalResult {
+                retriever: "bm25".into(),
+                content: "relevant fact".into(),
+            }]
+        );
         assert_eq!(prompt.active_tasks[0].task_id, "task-1");
         assert_eq!(prompt.active_tasks[0].description, "research");
     }
@@ -226,7 +226,6 @@ mod tests {
             "request-1",
             "tool data",
             vec![],
-            "",
             vec![],
             &[],
         );
@@ -238,7 +237,6 @@ mod tests {
             "task-1",
             "summary",
             vec![],
-            "",
             vec![],
             &[],
         );
@@ -249,7 +247,7 @@ mod tests {
 
     #[test]
     fn progress_keeps_task_reference_and_silence_keeps_duration() {
-        let progress = for_narration_from_data("generation-4", "task-1", "searching", vec![], "");
+        let progress = for_narration_from_data("generation-4", "task-1", "searching", vec![]);
         assert!(matches!(progress.trigger,
             Some(proto::generation_start::Trigger::ReasonerProgress(proto::ReasonerProgress { task_id, description }))
             if task_id == "task-1" && description == "searching"));
@@ -257,7 +255,6 @@ mod tests {
             "generation-5",
             std::time::Duration::from_millis(12_345),
             vec![],
-            "",
             vec![],
         );
         assert!(matches!(

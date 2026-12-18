@@ -10,7 +10,6 @@ sentences after boundary detection, never on individual tokens.
 
 import logging
 import re
-import uuid
 from dataclasses import dataclass, field
 
 from proto import kaguya_pb2
@@ -179,7 +178,6 @@ def process(sentence: str, identity: IdentityConfig) -> SoulContainerResult:
     for match in _TOOL_RE.finditer(text):
         result.tool_requests.append(
             kaguya_pb2.ToolRequest(
-                request_id=str(uuid.uuid4()),
                 tool_name=match.group(1),
                 args_json=match.group(2).strip(),
             )
@@ -190,7 +188,6 @@ def process(sentence: str, identity: IdentityConfig) -> SoulContainerResult:
     for match in _DELEGATE_RE.finditer(text):
         result.delegate_requests.append(
             kaguya_pb2.DelegateRequest(
-                task_id=str(uuid.uuid4()),
                 description=match.group(1).strip(),
             )
         )

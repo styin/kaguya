@@ -316,7 +316,7 @@ async def test_one_barge_in_ack_and_interrupted_completion_keep_generation_ident
                     )
                 )
                 await ready.wait()
-                # STOP and VAD can both interrupt one generation.
+                # Repeated barge-in signals can arrive on one generation.
                 yield kaguya_pb2.TalkerInput(barge_in=kaguya_pb2.BargeInSignal())
                 yield kaguya_pb2.TalkerInput(barge_in=kaguya_pb2.BargeInSignal())
 

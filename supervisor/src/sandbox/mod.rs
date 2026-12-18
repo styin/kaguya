@@ -30,8 +30,8 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::config::{SandboxBackendKind, SandboxConfig, SandboxModeKind};
-use crate::session_scope::SessionScope;
 use crate::telemetry::{TelemetryCorrelation, TelemetryHub};
+use kaguya_protocol::session_scope::SessionScope;
 
 const SANDBOX_CLEANUP_GRACE: Duration = Duration::from_secs(2);
 
@@ -297,29 +297,22 @@ impl SandboxManager {
         self.backend.name()
     }
 
-    /// Parse Tool Manager arguments, execute through the selected backend, and
-    /// return the canonical JSON payload placed on the P3 result path.
-    pub async fn exec_from_json(&self, allocation: &str, args_json: &str) -> String {
+    /// Parse Tool Manager arguments and execute through the selected backend.
+    pub async fn exec_result_from_json(&self, allocation: &str, args_json: &str) -> ExecResult {
         if !self.enabled {
-            return ExecResult::backend_error("sandbox is disabled").to_tool_json();
+            return ExecResult::backend_error("sandbox is disabled");
         }
         let args: ExecArguments = match serde_json::from_str(args_json) {
             Ok(v) => v,
-            Err(e) => {
-                return ExecResult::backend_error(format!("bad args JSON: {e}")).to_tool_json()
-            }
+            Err(e) => return ExecResult::backend_error(format!("bad args JSON: {e}")),
         };
         let lang_s = &args.language;
         let language = match Language::parse(lang_s) {
             Some(l) => l,
-            None => {
-                return ExecResult::backend_error(format!("unsupported language: {lang_s}"))
-                    .to_tool_json()
-            }
+            None => return ExecResult::backend_error(format!("unsupported language: {lang_s}")),
         };
         if !self.allowed.is_empty() && !self.allowed.contains(&language) {
-            return ExecResult::backend_error(format!("language not allowed: {lang_s}"))
-                .to_tool_json();
+            return ExecResult::backend_error(format!("language not allowed: {lang_s}"));
         }
         let req = ExecRequest {
             language,
@@ -328,7 +321,15 @@ impl SandboxManager {
             timeout: self.default_timeout,
             max_output_bytes: self.max_output_bytes,
         };
-        self.backend.execute(allocation, req).await.to_tool_json()
+        self.backend.execute(allocation, req).await
+    }
+
+    /// Parse Tool Manager arguments, execute through the selected backend, and
+    /// return the canonical JSON payload placed on the P3 result path.
+    pub async fn exec_from_json(&self, allocation: &str, args_json: &str) -> String {
+        self.exec_result_from_json(allocation, args_json)
+            .await
+            .to_tool_json()
     }
 }
 
@@ -428,36 +429,32 @@ impl SandboxProvider {
             "executing sandbox request"
         );
         let started = std::time::Instant::now();
-        let content = self.manager.exec_from_json(&allocation_id, args_json).await;
+        let result = self
+            .manager
+            .exec_result_from_json(&allocation_id, args_json)
+            .await;
         if let Some((telemetry, scope)) = &self.telemetry {
-            let result = serde_json::from_str::<serde_json::Value>(&content)
-                .unwrap_or_else(|_| serde_json::json!({}));
-            telemetry
-                .emit_with_correlation(
-                    "supervisor",
-                    "sandbox.exec.completed",
-                    TelemetryCorrelation {
-                        instance_id: Some(scope.instance_id().to_string()),
-                        session_id: Some(scope.session_id().to_string()),
-                        allocation_id: Some(allocation_id),
-                    },
-                    None,
-                    Some(request_id.to_string()),
-                    serde_json::json!({
-                        "handle": handle,
-                        "backend": self.backend_name(),
-                        "duration_ms": started.elapsed().as_millis() as u64,
-                        "exit_code": result.get("exit_code").and_then(|v| v.as_i64()),
-                        "timed_out": result.get("timed_out").and_then(|v| v.as_bool()).unwrap_or(false),
-                        "truncated": result.get("truncated").and_then(|v| v.as_bool()).unwrap_or(false),
-                        "stdout_bytes": result.get("stdout").and_then(|v| v.as_str()).map(str::len).unwrap_or(0),
-                        "stderr_bytes": result.get("stderr").and_then(|v| v.as_str()).map(str::len).unwrap_or(0),
-                        "error": result.get("error").cloned().unwrap_or(serde_json::Value::Null),
-                    }),
-                )
-                .await;
+            let mut correlation = TelemetryCorrelation::for_scope(*scope);
+            correlation.allocation_id = Some(allocation_id);
+            correlation.request_id = Some(request_id.to_string());
+            telemetry.emit(
+                "supervisor",
+                "sandbox.exec.completed",
+                correlation,
+                serde_json::json!({
+                    "handle": handle,
+                    "backend": self.backend_name(),
+                    "duration_ms": started.elapsed().as_millis() as u64,
+                    "exit_code": result.exit_code,
+                    "timed_out": result.timed_out,
+                    "truncated": result.truncated,
+                    "stdout_bytes": result.stdout.len(),
+                    "stderr_bytes": result.stderr.len(),
+                    "error": result.backend_error,
+                }),
+            );
         }
-        content
+        result.to_tool_json()
     }
 
     pub async fn release(&self, handle: &str) -> anyhow::Result<()> {

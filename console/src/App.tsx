@@ -2,8 +2,8 @@ import { useCallback, useEffect, useRef } from "react";
 import { createWsClient } from "./ws";
 import { startCapture, type CaptureHandle } from "./audio/capture";
 import type { EgressMessage, IngressMessage } from "./types";
-import { actions, useStore } from "./store";
-import { TurnsPanel } from "./regions/TurnsPanel/TurnsPanel";
+import { actions, getState, selectReconnectSinceSeq, useStore } from "./store";
+import { TranscriptPanel } from "./regions/TranscriptPanel/TranscriptPanel";
 import { Inspector } from "./regions/Inspector/Inspector";
 import { LeftRail } from "./regions/LeftRail/LeftRail";
 import { TopBar } from "./regions/TopBar/TopBar";
@@ -19,9 +19,10 @@ export default function App() {
 
   const wsRef = useRef<ReturnType<typeof createWsClient> | null>(null);
   const captureRef = useRef<CaptureHandle | null>(null);
-  const handleMessage = useCallback((msg: EgressMessage) => {
-    actions.recordWsIn(msg);
-  }, []);
+  const handleMessage = useCallback(
+    (msg: EgressMessage) => actions.recordWsIn(msg),
+    [],
+  );
 
   // Shared send channel for conversational ingress. Process/app control
   // routes use POST /api/... directly and do not flow through here.
@@ -38,6 +39,10 @@ export default function App() {
     const client = createWsClient({
       onStatus: actions.setWsStatus,
       onMessage: handleMessage,
+      getSinceSeq: () => {
+        const current = getState();
+        return selectReconnectSinceSeq(current.events, current.lastSeq);
+      },
     });
     wsRef.current = client;
     return () => client.close();
@@ -71,8 +76,8 @@ export default function App() {
       <aside className="region-leftrail">
         <LeftRail />
       </aside>
-      <main className="region-turns">
-        <TurnsPanel />
+      <main className="region-transcript">
+        <TranscriptPanel />
       </main>
       <aside className="region-inspector">
         <Inspector />

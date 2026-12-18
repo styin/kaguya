@@ -40,12 +40,16 @@ impl SilenceTimers {
     pub fn start(&self) -> CancellationToken {
         let token = CancellationToken::new();
         let child = token.child_token();
-        let targets = [self.soft_secs, self.follow_up_secs, self.context_shift_secs];
+        let targets = [
+            (self.soft_secs, "soft_prompt"),
+            (self.follow_up_secs, "follow_up"),
+            (self.context_shift_secs, "context_shift"),
+        ];
         let tx = self.p4_tx.clone();
 
         self.tasks.spawn("silence_timers", async move {
             let mut elapsed = 0u64;
-            for &target in &targets {
+            for &(target, tier) in &targets {
                 let wait = target.saturating_sub(elapsed);
                 tokio::select! {
                     _ = child.cancelled() => return,
@@ -53,6 +57,7 @@ impl SilenceTimers {
                         elapsed = target;
                         let _ = tx.send(InputEvent::SilenceExceeded {
                             duration: Duration::from_secs(target),
+                            tier,
                         }).await;
                     }
                 }

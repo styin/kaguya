@@ -11,4 +11,4 @@
 
 pub mod rag;
 
-pub use rag::RagCapability;
+pub use rag::{RagCapability, RetrievedMemory};

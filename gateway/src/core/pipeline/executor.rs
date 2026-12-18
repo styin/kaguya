@@ -7,19 +7,19 @@
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, RwLock};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::capabilities::RagCapability;
 use crate::clients::reasoner::ReasonerManager;
-use crate::clients::talker::TalkerClient;
+use crate::clients::talker::{TalkerClient, TalkerEvent};
 use crate::core::context;
-use crate::core::history::History;
 use crate::core::output::OutputManager;
 use crate::core::persona::Persona;
 use crate::core::silence::SilenceTimers;
 use crate::core::types::InputEvent;
-use crate::proto;
+use crate::storage::events::EventStore;
 use crate::tools::ToolRegistry;
+use kaguya_protocol::proto;
 
 use super::types::{PipelineAction, SessionState};
 
@@ -28,7 +28,7 @@ use super::types::{PipelineAction, SessionState};
 /// [`ActionExecutor`] instances per select-branch via [`executor()`](Self::executor).
 pub struct PipelineComponents<'a> {
     pub talker: &'a TalkerClient,
-    pub history: &'a History,
+    pub event_store: &'a Arc<EventStore>,
     pub output: &'a OutputManager,
     pub tools: &'a ToolRegistry,
     pub reasoner: &'a ReasonerManager,
@@ -36,7 +36,7 @@ pub struct PipelineComponents<'a> {
     pub silence: &'a SilenceTimers,
     pub persona: &'a Persona,
     pub shared_persona: &'a Arc<RwLock<proto::PersonaConfig>>,
-    pub talker_output_tx: mpsc::Sender<proto::TalkerOutput>,
+    pub talker_output_tx: mpsc::Sender<TalkerEvent>,
     pub p3_tx: mpsc::Sender<InputEvent>,
 }
 
@@ -48,7 +48,7 @@ impl<'a> PipelineComponents<'a> {
     {
         ActionExecutor {
             talker: self.talker,
-            history: self.history,
+            event_store: self.event_store,
             output: self.output,
             tools: self.tools,
             reasoner: self.reasoner,
@@ -67,7 +67,7 @@ impl<'a> PipelineComponents<'a> {
 /// Produced by [`PipelineComponents::executor()`] per select-branch.
 pub struct ActionExecutor<'a> {
     pub talker: &'a TalkerClient,
-    pub history: &'a History,
+    pub event_store: &'a Arc<EventStore>,
     pub output: &'a OutputManager,
     pub tools: &'a ToolRegistry,
     pub reasoner: &'a ReasonerManager,
@@ -75,7 +75,7 @@ pub struct ActionExecutor<'a> {
     pub silence: &'a SilenceTimers,
     pub persona: &'a Persona,
     pub shared_persona: &'a Arc<RwLock<proto::PersonaConfig>>,
-    pub talker_output_tx: mpsc::Sender<proto::TalkerOutput>,
+    pub talker_output_tx: mpsc::Sender<TalkerEvent>,
     pub p3_tx: mpsc::Sender<InputEvent>,
     pub state: &'a mut SessionState,
 }
@@ -91,22 +91,36 @@ impl<'a> ActionExecutor<'a> {
     async fn execute_one(&mut self, action: PipelineAction) {
         match action {
             // ── Talker dispatch ──
-            PipelineAction::DispatchTalker { context, kind } => {
-                debug!(?kind, "executor: dispatching Talker");
+            PipelineAction::DispatchTalker {
+                context,
+                kind,
+                trigger_ids,
+            } => {
+                let generation_id = context.generation_id.clone();
+                debug!(?kind, %generation_id, "executor: dispatching Talker");
                 let token = self
                     .talker
-                    .dispatch(context, self.talker_output_tx.clone())
+                    .dispatch(context, trigger_ids, self.talker_output_tx.clone())
                     .await;
-                self.state.active_gen = Some(token);
+                if let Some(active) = self.state.active_generation_mut(&generation_id) {
+                    active.cancel_token = Some(token);
+                } else {
+                    token.cancel();
+                }
             }
 
-            PipelineAction::BargeIn => {
-                self.talker.barge_in().await;
+            PipelineAction::BargeIn { generation_id } => {
+                self.talker.barge_in(&generation_id).await;
             }
 
             // ── Output routing ──
-            PipelineAction::SendResponseStarted { generation_id } => {
-                self.output.send_response_started(&generation_id);
+            PipelineAction::SendResponseStarted {
+                seq,
+                generation_id,
+                triggered_by,
+            } => {
+                self.output
+                    .send_response_started(seq, &generation_id, &triggered_by);
             }
 
             PipelineAction::SendSentence {
@@ -124,61 +138,60 @@ impl<'a> ActionExecutor<'a> {
             }
 
             PipelineAction::SendResponseComplete {
+                seq,
                 generation_id,
-                was_interrupted,
+                outcome,
+                content,
+                emotions,
             } => {
-                self.output
-                    .send_response_complete(&generation_id, was_interrupted);
+                self.output.send_response_complete(
+                    seq,
+                    &generation_id,
+                    outcome,
+                    content.as_deref(),
+                    &emotions,
+                );
             }
 
-            PipelineAction::SendUserInput { text } => {
-                self.output.send_user_input(&text);
-            }
-
-            // ── History ──
-            PipelineAction::AppendUserHistory { text } => {
-                self.history.append_user(&text).await;
-            }
-
-            PipelineAction::AppendAssistantHistory { text } => {
-                self.history.append_assistant(&text).await;
-            }
-
-            PipelineAction::AppendAssistantPartialHistory { spoken_text } => {
-                self.history.append_assistant_partial(&spoken_text).await;
-            }
-
-            PipelineAction::AppendToolResultHistory { tool_name, content } => {
-                self.history.append_tool_result(&tool_name, &content).await;
+            PipelineAction::SendUserInput {
+                seq,
+                input_id,
+                text,
+                channel,
+            } => {
+                self.output.send_user_input(seq, &input_id, &text, channel);
             }
 
             // ── Tool / Reasoner dispatch ──
             PipelineAction::DispatchTool {
+                generation_id,
                 request_id,
                 tool_name,
                 args_json,
             } => {
+                debug!(%generation_id, %request_id, %tool_name, "executor: dispatching tool");
                 self.tools
                     .dispatch(request_id, tool_name, args_json, self.p3_tx.clone());
             }
 
             PipelineAction::StartReasoner {
+                generation_id,
                 task_id,
                 description,
             } => {
                 self.reasoner
-                    .start(task_id, description, self.p3_tx.clone())
+                    .start(generation_id, task_id, description, self.p3_tx.clone())
                     .await;
             }
 
-            // ── Post-turn ──
+            // ── Post-response ──
             PipelineAction::EvaluateAndStoreMemory {
                 user_input,
                 assistant_response,
-                generation_id,
+                source_record_ids,
             } => {
                 self.rag
-                    .evaluate_and_store(&user_input, &assistant_response, &generation_id)
+                    .evaluate_and_store(&user_input, &assistant_response, &source_record_ids)
                     .await;
             }
 
@@ -199,14 +212,12 @@ impl<'a> ActionExecutor<'a> {
 
             PipelineAction::PrefillCache => {
                 let tasks = self.reasoner.active_tasks().await;
-                let pctx = context::for_prefill(
-                    self.history,
-                    &self.state.last_memory_md,
-                    self.tools,
-                    &tasks,
-                )
-                .await;
-                self.talker.prefill_cache(pctx).await;
+                match context::for_prefill(self.event_store, self.tools, &tasks).await {
+                    Ok(pctx) => self.talker.prefill_cache(pctx).await,
+                    Err(error) => {
+                        warn!(%error, "skipping speculative prefill due to storage error")
+                    }
+                }
             }
 
             // ── Silence ──

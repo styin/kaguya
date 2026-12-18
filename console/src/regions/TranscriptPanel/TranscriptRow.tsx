@@ -1,34 +1,27 @@
 import { useEffect, useState } from "react";
-import type { AssistantTurn, Turn } from "../../types";
-import { turnDurationMs } from "../../store";
+import type { GenerationEntry, TranscriptEntry } from "../../types";
+import { entryBody, entryKey, generationDurationMs } from "../../store";
 
-export function turnKey(t: Turn): string {
-  return t.kind === "assistant" ? `assistant:${t.generation_id}` : `user:${t.ts}`;
-}
-
-export function turnBody(t: Turn): string {
-  return t.kind === "assistant" ? t.sentences.map((s) => s.text).join(" ") : t.text;
-}
-
-export function TurnRow({
-  turn,
+export function TranscriptRow({
+  entry,
   selectedKey,
   onSelect,
 }: {
-  turn: Turn;
+  entry: TranscriptEntry;
   selectedKey: string | null;
   onSelect: (key: string | null) => void;
 }) {
-  const k = turnKey(turn);
+  const k = entryKey(entry);
   const selected = selectedKey === k;
   const dimmed = selectedKey !== null && !selected;
-  const isUser = turn.kind === "user";
-  const streaming = turn.kind === "assistant" && turn.complete_at === null;
-  const interrupted = turn.kind === "assistant" && turn.interrupted;
-  const ts = isUser ? turn.ts : turn.started_at;
+  const isUser = entry.kind === "user";
+  const streaming = entry.kind === "assistant" && entry.completion === null;
+  const outcome = entry.kind === "assistant" ? entry.completion?.outcome ?? null : null;
+  const abnormal = outcome !== null && outcome !== "completed";
+  const ts = isUser ? entry.ts : entry.started_at;
 
   const cls =
-    "turn-row" +
+    "entry-row" +
     (isUser ? " user" : "") +
     (selected ? " selected" : "") +
     (streaming ? " live" : "") +
@@ -39,38 +32,40 @@ export function TurnRow({
       <div className="stripes">
         {streaming ? (
           <span className="stripe live" />
-        ) : interrupted ? (
+        ) : abnormal ? (
           <span className="stripe interrupted" />
         ) : (
           <span className="stripe quiet" />
         )}
       </div>
-      <div className="turn-time">
+      <div className="entry-time">
         <div className="abs">{formatAbs(ts)}</div>
         <div className="rel"><RelativeTime ts={ts} /></div>
       </div>
-      <div className="turn-body">
-        <div className="turn-who">
+      <div className="entry-body">
+        <div className="entry-who">
           <span className="who-name">{isUser ? "User" : "Kaguya"}</span>
           {!isUser && (
-            <span className="turn-id mono">{turn.generation_id.slice(0, 8)}</span>
+            <span className="entry-id mono">{entry.generation_id.slice(0, 8)}</span>
           )}
-          <span className="turn-tags">
+          <span className="entry-tags">
             {streaming && <span className="tag live">live</span>}
-            {interrupted && <span className="tag interrupted">interrupted</span>}
+            {outcome === "interrupted" && <span className="tag interrupted">interrupted</span>}
+            {outcome === "abandoned" && <span className="tag interrupted">abandoned</span>}
+            {outcome === "failed" && <span className="tag interrupted">failed</span>}
           </span>
         </div>
-        <div className={"turn-text" + (isUser ? " user" : "") + (streaming ? " streaming" : "")}>
-          {turnBody(turn) || (streaming ? "…" : "")}
+        <div className={"entry-text" + (isUser ? " user" : "") + (streaming ? " streaming" : "")}>
+          {entryBody(entry) || (streaming ? "…" : "")}
           {streaming && <span className="ellipsis-fade">…</span>}
         </div>
         {!isUser && (
           <AssistantMeta
-            turn={turn}
+            entry={entry}
           />
         )}
         {isUser && (
-          <div className="turn-meta-mini"><span>{turn.text.length} chars · {turn.source}</span></div>
+          <div className="entry-meta-mini"><span>{entry.text.length} chars · {entry.channel}</span></div>
         )}
       </div>
     </div>
@@ -78,16 +73,18 @@ export function TurnRow({
 }
 
 function AssistantMeta({
-  turn,
+  entry,
 }: {
-  turn: AssistantTurn;
+  entry: GenerationEntry;
 }) {
-  const dur = turnDurationMs(turn);
+  const dur = generationDurationMs(entry);
+  const triggerSummary = entry.triggered_by.map((t) => t.kind).join(", ");
   return (
-    <div className="turn-meta-mini">
+    <div className="entry-meta-mini">
       <span>dur <b>{dur === null ? "—" : `${(dur / 1000).toFixed(2)}s`}</b></span>
-      <span>sent <b>{turn.sentences.length}{turn.complete_at === null ? "…" : ""}</b></span>
-      {turn.emotion && <span>emo <b>{turn.emotion}</b></span>}
+      <span>sent <b>{entry.sentences.length}{entry.completion === null ? "…" : ""}</b></span>
+      {entry.emotion && <span>emo <b>{entry.emotion}</b></span>}
+      {triggerSummary && <span>trig <b>{triggerSummary}</b></span>}
     </div>
   );
 }
@@ -111,4 +108,3 @@ function formatAbs(ms: number): string {
   const s = String(d.getSeconds()).padStart(2, "0");
   return `${h}:${m}:${s}`;
 }
-

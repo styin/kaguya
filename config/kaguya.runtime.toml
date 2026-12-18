@@ -10,6 +10,10 @@ portable_root = "../gateway/data"
 # After init-instance/fork-instance, select the printed manifest_reference.
 # manifest = "instances/<InstanceId>/instance.toml"
 
+[llm]
+base_url = "http://localhost:1234"
+health_path = "/v1/models"
+
 [sandbox]
 # Supervisor-owned provider used by Gateway's sandbox_exec tool.
 enabled = true
@@ -33,13 +37,20 @@ criticality = "required"
 restart = "on_failure"
 max_restarts = 5
 restart_window_secs = 300
-command = "source $HOME/.cargo/env && cargo run --features dev-console"
-command_win32 = "cargo run --features dev-console"
 cwd = "../gateway"
 provides = ["gateway"]
 
+[profiles.app.processes.gateway.command]
+program = "cargo"
+args = ["run", "--features", "dev-console", "--"]
+shell = false
+
 [profiles.app.processes.gateway.env]
 RUST_LOG = "kaguya_gateway=debug"
+
+[profiles.app.processes.gateway.bind]
+grpc = "0.0.0.0:50051"
+websocket = "127.0.0.1:8080"
 
 [profiles.app.processes.gateway.endpoints]
 grpc = "http://127.0.0.1:50051"
@@ -53,13 +64,18 @@ criticality = "required"
 restart = "keep_alive"
 max_restarts = 5
 restart_window_secs = 300
-command = ".venv/bin/python main.py"
-command_win32 = ".venv\\Scripts\\python.exe main.py"
 cwd = "../talker"
 provides = ["talker", "listener", "stt", "vad", "tts"]
 
-[profiles.app.processes.voice_stack.env]
-KAGUYA_LLM_BASE_URL = "http://localhost:1234"
+[profiles.app.processes.voice_stack.command]
+args = ["main.py"]
+shell = false
+
+[profiles.app.processes.voice_stack.command.unix]
+program = ".venv/bin/python"
+
+[profiles.app.processes.voice_stack.command.windows]
+program = ".venv\\Scripts\\python.exe"
 
 [profiles.app.processes.voice_stack.bind]
 talker_grpc = "0.0.0.0:50053"
@@ -71,7 +87,6 @@ talker_grpc = "http://127.0.0.1:50053"
 listener_grpc = "http://127.0.0.1:50055"
 listener_audio = "127.0.0.1:50056"
 
-
 [profiles.app.processes.llm_server]
 enabled = true
 label = "LLM server"
@@ -79,22 +94,28 @@ launch = "external"
 criticality = "degraded_usable"
 restart = "never"
 provides = ["llm"]
-health_url = "http://localhost:1234/v1/models"
 poll_interval_ms = 5000
 
 [profiles.dev_standalone.processes.gateway]
 enabled = true
 label = "Gateway"
-launch = "external"
+launch = "on_demand"
 criticality = "required"
 restart = "never"
-command = "source $HOME/.cargo/env && cargo run --features dev-console"
-command_win32 = "cargo run --features dev-console"
 cwd = "../gateway"
 provides = ["gateway"]
 
+[profiles.dev_standalone.processes.gateway.command]
+program = "cargo"
+args = ["run", "--features", "dev-console", "--"]
+shell = false
+
 [profiles.dev_standalone.processes.gateway.env]
 RUST_LOG = "kaguya_gateway=debug"
+
+[profiles.dev_standalone.processes.gateway.bind]
+grpc = "0.0.0.0:50051"
+websocket = "127.0.0.1:8080"
 
 [profiles.dev_standalone.processes.gateway.endpoints]
 grpc = "http://127.0.0.1:50051"
@@ -103,16 +124,21 @@ websocket = "http://127.0.0.1:8080"
 [profiles.dev_standalone.processes.voice_stack]
 enabled = true
 label = "Voice Stack"
-launch = "external"
+launch = "on_demand"
 criticality = "degraded_usable"
 restart = "never"
-command = ".venv/bin/python main.py"
-command_win32 = ".venv\\Scripts\\python.exe main.py"
 cwd = "../talker"
 provides = ["talker", "listener", "stt", "vad", "tts"]
 
-[profiles.dev_standalone.processes.voice_stack.env]
-KAGUYA_LLM_BASE_URL = "http://localhost:1234"
+[profiles.dev_standalone.processes.voice_stack.command]
+args = ["main.py"]
+shell = false
+
+[profiles.dev_standalone.processes.voice_stack.command.unix]
+program = ".venv/bin/python"
+
+[profiles.dev_standalone.processes.voice_stack.command.windows]
+program = ".venv\\Scripts\\python.exe"
 
 [profiles.dev_standalone.processes.voice_stack.bind]
 talker_grpc = "0.0.0.0:50053"
@@ -123,3 +149,12 @@ listener_audio = "0.0.0.0:50056"
 talker_grpc = "http://127.0.0.1:50053"
 listener_grpc = "http://127.0.0.1:50055"
 listener_audio = "127.0.0.1:50056"
+
+[profiles.dev_standalone.processes.llm_server]
+enabled = true
+label = "LLM server"
+launch = "external"
+criticality = "degraded_usable"
+restart = "never"
+provides = ["llm"]
+poll_interval_ms = 5000

@@ -9,6 +9,7 @@
 //! the endpoint, connects, sends the current persona, and watches for
 //! [`Readiness::Degraded`] to trigger reconnection.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio_stream::wrappers::ReceiverStream;
@@ -17,10 +18,10 @@ use tonic::transport::Channel;
 use tracing::{debug, error, info, warn};
 
 use crate::lifecycle::{ManagedConnectionHandle, Readiness, ReconnectPolicy, TaskSpawner};
-use crate::proto;
-use crate::proto::talker_service_client::TalkerServiceClient;
-use crate::session_scope::SessionScope;
-use crate::telemetry::TelemetryClient;
+use crate::telemetry::{TelemetryClient, TelemetryCorrelation};
+use kaguya_protocol::proto;
+use kaguya_protocol::proto::talker_service_client::TalkerServiceClient;
+use kaguya_protocol::session_scope::SessionScope;
 
 fn trigger_name(trigger: Option<&proto::generation_start::Trigger>) -> &'static str {
     match trigger {
@@ -34,6 +35,36 @@ fn trigger_name(trigger: Option<&proto::generation_start::Trigger>) -> &'static 
     }
 }
 
+static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Events delivered from an active Talker `Converse` stream task to the pipeline loop.
+#[derive(Debug, Clone)]
+pub enum TalkerEvent {
+    /// A validated `TalkerOutput` frame received from Talker.
+    Output(proto::TalkerOutput),
+    /// The stream failed or ended before `ResponseComplete` without external cancellation.
+    StreamFailed {
+        generation_id: String,
+        reason: String,
+    },
+}
+
+struct ActiveStream {
+    stream_id: u64,
+    generation_id: String,
+    tx: mpsc::Sender<proto::TalkerInput>,
+}
+
+async fn clear_stream_if_current(stream_tx: &Mutex<Option<ActiveStream>>, stream_id: u64) {
+    let mut guard = stream_tx.lock().await;
+    if guard
+        .as_ref()
+        .is_some_and(|active| active.stream_id == stream_id)
+    {
+        *guard = None;
+    }
+}
+
 /// Persistent gRPC client for the Talker process.
 ///
 /// Holds a reusable channel and the sender half of the active Converse bidi
@@ -43,7 +74,7 @@ fn trigger_name(trigger: Option<&proto::generation_start::Trigger>) -> &'static 
 pub struct TalkerClient {
     inner: Arc<RwLock<Option<TalkerServiceClient<Channel>>>>,
     endpoint: String,
-    stream_tx: Arc<Mutex<Option<mpsc::Sender<proto::TalkerInput>>>>,
+    stream_tx: Arc<Mutex<Option<ActiveStream>>>,
     tasks: TaskSpawner,
     connection: ManagedConnectionHandle,
     reconnect: ReconnectPolicy,
@@ -132,7 +163,8 @@ impl TalkerClient {
     pub async fn dispatch(
         &self,
         mut ctx: proto::GenerationStart,
-        output_tx: mpsc::Sender<proto::TalkerOutput>,
+        trigger_ids: Vec<String>,
+        output_tx: mpsc::Sender<TalkerEvent>,
     ) -> CancellationToken {
         ctx.session = Some(self.scope.to_proto());
         let token = CancellationToken::new();
@@ -152,25 +184,32 @@ impl TalkerClient {
         if let Some(telemetry) = &telemetry {
             telemetry.emit(
                 "talker.dispatch.started",
-                Some(generation_id.clone()),
-                None,
+                TelemetryCorrelation {
+                    generation_id: Some(generation_id.clone()),
+                    ..Default::default()
+                },
                 serde_json::json!({
                     "history_count": ctx.prompt_context.as_ref().map_or(0, |prompt| prompt.history.len()),
                     "retrieval_count": ctx.prompt_context.as_ref().map_or(0, |prompt| prompt.retrieval_results.len()),
-                    "memory_chars": ctx.prompt_context.as_ref().map_or(0, |prompt| prompt.memory_contents.chars().count()),
                     "tool_count": ctx.prompt_context.as_ref().map_or(0, |prompt| prompt.tools.len()),
                     "user_input_chars": match ctx.trigger.as_ref() {
                         Some(proto::generation_start::Trigger::UserInput(input)) => input.text.chars().count(),
                         _ => 0,
                     },
                     "trigger": trigger_name(ctx.trigger.as_ref()),
+                    "trigger_ids": trigger_ids,
                 }),
             );
         }
         let _ = tx.try_send(proto::TalkerInput {
             payload: Some(proto::talker_input::Payload::Start(ctx)),
         });
-        *stream_tx_arc.lock().await = Some(tx);
+        let stream_id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+        *stream_tx_arc.lock().await = Some(ActiveStream {
+            stream_id,
+            generation_id: generation_id.clone(),
+            tx,
+        });
 
         self.tasks.spawn("talker_dispatch", async move {
             let maybe_client = inner.read().await.clone();
@@ -181,7 +220,16 @@ impl TalkerClient {
                         Self::connect_with_policy(&endpoint, connection.clone(), reconnect).await
                     else {
                         error!("Talker reconnect failed after policy was exhausted");
-                        *stream_tx_arc.lock().await = None;
+                        clear_stream_if_current(&stream_tx_arc, stream_id).await;
+                        if !child.is_cancelled() {
+                            let _ = output_tx
+                                .send(TalkerEvent::StreamFailed {
+                                    generation_id,
+                                    reason: "Talker reconnect failed after policy was exhausted"
+                                        .into(),
+                                })
+                                .await;
+                        }
                         return;
                     };
                     *inner.write().await = Some(client.clone());
@@ -191,25 +239,44 @@ impl TalkerClient {
 
             let outbound = ReceiverStream::new(rx);
             let request = tonic::Request::new(outbound);
-            let mut inbound = match client.converse(request).await {
-                Ok(resp) => {
-                    connection.set_readiness(Readiness::Ready);
-                    resp.into_inner()
-                }
-                Err(e) => {
-                    connection.set_readiness(Readiness::Degraded);
-                    error!("Converse failed: {e}");
-                    *stream_tx_arc.lock().await = None;
+            let mut inbound = tokio::select! {
+                biased;
+                _ = child.cancelled() => {
+                    debug!(%generation_id, "Talker dispatch cancelled before stream opened");
+                    clear_stream_if_current(&stream_tx_arc, stream_id).await;
                     return;
+                }
+                resp = client.converse(request) => match resp {
+                    Ok(resp) => {
+                        connection.set_readiness(Readiness::Ready);
+                        resp.into_inner()
+                    }
+                    Err(e) => {
+                        connection.set_readiness(Readiness::Degraded);
+                        error!("Converse failed: {e}");
+                        clear_stream_if_current(&stream_tx_arc, stream_id).await;
+                        if !child.is_cancelled() {
+                            let _ = output_tx
+                                .send(TalkerEvent::StreamFailed {
+                                    generation_id,
+                                    reason: format!("Converse failed: {e}"),
+                                })
+                                .await;
+                        }
+                        return;
+                    }
                 }
             };
 
             let mut first_output_sent = false;
             let mut first_sentence_sent = false;
+            let mut saw_complete = false;
+            let mut failure_reason: Option<String> = None;
             loop {
                 tokio::select! {
+                    biased;
                     _ = child.cancelled() => {
-                        debug!("Talker dispatch cancelled externally");
+                        debug!(%generation_id, "Talker dispatch cancelled externally");
                         break;
                     }
                     result = inbound.message() => {
@@ -218,15 +285,27 @@ impl TalkerClient {
                                 if output.generation_id.is_empty() || output.generation_id != generation_id {
                                     connection.set_readiness(Readiness::Degraded);
                                     error!(%generation_id, response_generation = %output.generation_id, "Talker response generation is missing or differs from its stream");
+                                    failure_reason = Some(
+                                        "Talker response generation is missing or differs from its stream"
+                                            .into(),
+                                    );
                                     break;
+                                }
+                                if matches!(
+                                    output.payload.as_ref(),
+                                    Some(proto::talker_output::Payload::ResponseComplete(_))
+                                ) {
+                                    saw_complete = true;
                                 }
                                 if let Some(telemetry) = &telemetry {
                                     if !first_output_sent {
                                         first_output_sent = true;
                                         telemetry.emit(
                                             "talker.first_output",
-                                            Some(generation_id.clone()),
-                                            None,
+                                            TelemetryCorrelation {
+                                                generation_id: Some(generation_id.clone()),
+                                                ..Default::default()
+                                            },
                                             serde_json::json!({
                                                 "duration_ms": dispatch_started.elapsed().as_millis() as u64,
                                             }),
@@ -241,20 +320,32 @@ impl TalkerClient {
                                         first_sentence_sent = true;
                                         telemetry.emit(
                                             "talker.first_sentence",
-                                            Some(generation_id.clone()),
-                                            None,
+                                            TelemetryCorrelation {
+                                                generation_id: Some(generation_id.clone()),
+                                                ..Default::default()
+                                            },
                                             serde_json::json!({
                                                 "duration_ms": dispatch_started.elapsed().as_millis() as u64,
                                             }),
                                         );
                                     }
                                 }
-                                if output_tx.send(output).await.is_err() { break; }
+                                if output_tx.send(TalkerEvent::Output(output)).await.is_err() { break; }
                             }
-                            Ok(None) => break,
+                            Ok(None) => {
+                                if !saw_complete {
+                                    connection.set_readiness(Readiness::Degraded);
+                                    warn!(%generation_id, "Talker stream ended before ResponseComplete");
+                                    failure_reason = Some(
+                                        "Talker stream ended before ResponseComplete".into(),
+                                    );
+                                }
+                                break;
+                            }
                             Err(e) => {
                                 connection.set_readiness(Readiness::Degraded);
                                 error!("Talker stream error: {e}");
+                                failure_reason = Some(format!("Talker stream error: {e}"));
                                 break;
                             }
                         }
@@ -262,7 +353,17 @@ impl TalkerClient {
                 }
             }
 
-            *stream_tx_arc.lock().await = None;
+            clear_stream_if_current(&stream_tx_arc, stream_id).await;
+            if !child.is_cancelled() {
+                if let Some(reason) = failure_reason {
+                    let _ = output_tx
+                        .send(TalkerEvent::StreamFailed {
+                            generation_id,
+                            reason,
+                        })
+                        .await;
+                }
+            }
         });
 
         token
@@ -321,26 +422,32 @@ impl TalkerClient {
         Ok(TalkerServiceClient::new(channel))
     }
 
-    /// Send inline barge-in on the active Converse stream.
-    pub async fn barge_in(&self) {
-        let guard = self.stream_tx.lock().await;
-        if let Some(tx) = guard.as_ref() {
+    /// Send inline barge-in on the active Converse stream if it matches `generation_id`.
+    pub async fn barge_in(&self, generation_id: &str) {
+        let tx = {
+            let guard = self.stream_tx.lock().await;
+            guard
+                .as_ref()
+                .filter(|active| active.generation_id == generation_id)
+                .map(|active| active.tx.clone())
+        };
+        if let Some(tx) = tx {
             let msg = proto::TalkerInput {
                 payload: Some(proto::talker_input::Payload::BargeIn(
                     proto::BargeInSignal {},
                 )),
             };
             if tx.send(msg).await.is_err() {
-                debug!("barge-in: stream already closed");
+                debug!(%generation_id, "barge-in: stream already closed");
             } else {
-                debug!("→ BargeIn (inline)");
+                debug!(%generation_id, "→ BargeIn (inline)");
             }
         } else {
-            debug!("barge-in: no active stream (Talker idle)");
+            debug!(%generation_id, "barge-in: no matching active stream");
         }
     }
 
-    /// Hint the Talker to prefill its KV cache for the next turn.
+    /// Hint the Talker to prefill its KV cache for the next generation.
     pub async fn prefill_cache(&self, context: proto::PromptContext) {
         let Some(mut client) = self.inner.read().await.clone() else {
             return;
@@ -520,7 +627,7 @@ mod tests {
 
     // ── Recovery loop integration tests ──
 
-    use crate::proto::talker_service_server::{
+    use kaguya_protocol::proto::talker_service_server::{
         TalkerService as TalkerServiceTrait, TalkerServiceServer,
     };
     use tokio_stream::wrappers::TcpListenerStream;
@@ -720,15 +827,7 @@ mod tests {
     }
 
     fn start_for() -> proto::GenerationStart {
-        crate::core::context::assemble_from_data(
-            "generation-1",
-            "hello",
-            vec![],
-            "",
-            vec![],
-            vec![],
-            &[],
-        )
+        crate::core::context::assemble_from_data("generation-1", "hello", vec![], &[], vec![], &[])
     }
 
     struct HandshakeTalker {
@@ -773,12 +872,10 @@ mod tests {
                     emotion: "joy".into(),
                 }),
                 Payload::ToolRequest(proto::ToolRequest {
-                    request_id: "request-1".into(),
                     tool_name: "read_file".into(),
                     args_json: "{}".into(),
                 }),
                 Payload::DelegateRequest(proto::DelegateRequest {
-                    task_id: "task-1".into(),
                     description: "research".into(),
                 }),
                 Payload::BargeInAck(proto::BargeInAck {
@@ -872,7 +969,7 @@ mod tests {
         assert_eq!(connection.readiness(), Readiness::Ready);
         client.prefill_cache(proto::PromptContext::default()).await;
         let (tx, mut rx) = mpsc::channel(4);
-        client.dispatch(start_for(), tx).await;
+        client.dispatch(start_for(), vec!["inp-1".into()], tx).await;
         let observed = tokio::time::timeout(Duration::from_secs(3), received.recv())
             .await
             .unwrap()
@@ -883,8 +980,11 @@ mod tests {
             .await
             .unwrap()
         {
-            assert_eq!(event.generation_id, "generation-1");
-            outputs.push(event);
+            let TalkerEvent::Output(output) = event else {
+                panic!("unexpected StreamFailed on clean handshake: {event:?}");
+            };
+            assert_eq!(output.generation_id, "generation-1");
+            outputs.push(output);
         }
         assert_eq!(outputs.len(), 7);
         assert!(matches!(
@@ -909,18 +1009,228 @@ mod tests {
                 test_scope(),
             );
             let (tx, mut rx) = mpsc::channel(4);
-            client.dispatch(start_for(), tx).await;
-            let mut count = 0;
-            while tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            client.dispatch(start_for(), vec!["inp-1".into()], tx).await;
+            let mut output_count = 0;
+            let mut saw_stream_failed = false;
+            while let Some(event) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
                 .await
                 .unwrap()
-                .is_some()
             {
-                count += 1;
+                match event {
+                    TalkerEvent::Output(out) => {
+                        assert_eq!(out.generation_id, "generation-1");
+                        output_count += 1;
+                    }
+                    TalkerEvent::StreamFailed { generation_id, .. } => {
+                        assert_eq!(generation_id, "generation-1");
+                        saw_stream_failed = true;
+                    }
+                }
             }
-            assert_eq!(count, expected_outputs);
+            assert_eq!(output_count, expected_outputs);
+            assert!(saw_stream_failed);
             assert_eq!(connection.readiness(), Readiness::Degraded);
             shutdown.cancel();
         }
+    }
+
+    #[tokio::test]
+    async fn stale_dispatch_exit_does_not_clear_newer_stream_tx_and_barge_in_is_targeted() {
+        use tokio::sync::Notify;
+
+        struct OverlappingTalker {
+            opened_tx: mpsc::UnboundedSender<String>,
+            barge_in_tx: mpsc::UnboundedSender<String>,
+            close_gen1: Arc<Notify>,
+        }
+
+        #[tonic::async_trait]
+        impl TalkerServiceTrait for OverlappingTalker {
+            type ConverseStream = ReceiverStream<Result<proto::TalkerOutput, tonic::Status>>;
+
+            async fn converse(
+                &self,
+                req: tonic::Request<tonic::Streaming<proto::TalkerInput>>,
+            ) -> Result<tonic::Response<Self::ConverseStream>, tonic::Status> {
+                let mut input = req.into_inner();
+                let first = input
+                    .message()
+                    .await?
+                    .ok_or_else(|| tonic::Status::invalid_argument("missing start"))?;
+                let Some(proto::talker_input::Payload::Start(start)) = first.payload else {
+                    return Err(tonic::Status::invalid_argument("start must be first"));
+                };
+                let generation_id = start.generation_id.clone();
+                let (out_tx, out_rx) = mpsc::channel(8);
+                out_tx
+                    .send(Ok(proto::TalkerOutput {
+                        seq: 1,
+                        generation_id: generation_id.clone(),
+                        payload: Some(proto::talker_output::Payload::ResponseStarted(
+                            proto::ResponseStarted {},
+                        )),
+                    }))
+                    .await
+                    .unwrap();
+                self.opened_tx.send(generation_id.clone()).unwrap();
+
+                let barge_in_tx = self.barge_in_tx.clone();
+                let close_gen1 = Arc::clone(&self.close_gen1);
+                let gen_id_for_task = generation_id.clone();
+                tokio::spawn(async move {
+                    let _keep_tx_open = &out_tx;
+                    if gen_id_for_task == "gen-1" {
+                        close_gen1.notified().await;
+                        drop(out_tx);
+                        return;
+                    }
+                    while let Ok(Some(msg)) = input.message().await {
+                        if matches!(msg.payload, Some(proto::talker_input::Payload::BargeIn(_))) {
+                            let _ = barge_in_tx.send(gen_id_for_task.clone());
+                            break;
+                        }
+                    }
+                    let _ = out_tx
+                        .send(Ok(proto::TalkerOutput {
+                            seq: 2,
+                            generation_id: gen_id_for_task,
+                            payload: Some(proto::talker_output::Payload::ResponseComplete(
+                                proto::ResponseComplete {
+                                    was_interrupted: true,
+                                },
+                            )),
+                        }))
+                        .await;
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(out_rx)))
+            }
+
+            async fn prefill_cache(
+                &self,
+                _req: tonic::Request<proto::PrefillRequest>,
+            ) -> Result<tonic::Response<proto::PrefillAck>, tonic::Status> {
+                Ok(tonic::Response::new(proto::PrefillAck {}))
+            }
+
+            async fn update_persona(
+                &self,
+                _req: tonic::Request<proto::UpdatePersonaRequest>,
+            ) -> Result<tonic::Response<proto::PersonaAck>, tonic::Status> {
+                Ok(tonic::Response::new(proto::PersonaAck {}))
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let shutdown = CancellationToken::new();
+        let server_stop = shutdown.clone();
+        let (opened_tx, mut opened_rx) = mpsc::unbounded_channel();
+        let (barge_in_tx, mut barge_in_rx) = mpsc::unbounded_channel();
+        let close_gen1 = Arc::new(Notify::new());
+        let server = OverlappingTalker {
+            opened_tx,
+            barge_in_tx,
+            close_gen1: Arc::clone(&close_gen1),
+        };
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(TalkerServiceServer::new(server))
+                .serve_with_incoming_shutdown(
+                    TcpListenerStream::new(listener),
+                    server_stop.cancelled(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let lifecycle = LifecycleSupervisor::new();
+        let connection = lifecycle.register_connection("talker");
+        let client = TalkerClient::with_reconnect_policy(
+            endpoint,
+            lifecycle.spawner(),
+            connection.clone(),
+            fast_policy(),
+            test_scope(),
+        );
+        assert!(client.try_connect().await);
+        client
+            .update_persona(proto::PersonaConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(connection.readiness(), Readiness::Ready);
+
+        let (out_tx, mut out_rx) = mpsc::channel(16);
+        let mut gen1_ctx = start_for();
+        gen1_ctx.generation_id = "gen-1".into();
+        let token1 = client
+            .dispatch(gen1_ctx, vec!["inp-1".into()], out_tx.clone())
+            .await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), opened_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            "gen-1"
+        );
+
+        let mut gen2_ctx = start_for();
+        gen2_ctx.generation_id = "gen-2".into();
+        let _token2 = client
+            .dispatch(gen2_ctx, vec!["inp-2".into()], out_tx)
+            .await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), opened_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            "gen-2"
+        );
+
+        // Cancel gen-1 and close stream 1 so dispatch 1 exits after gen-2 registered its stream.
+        token1.cancel();
+        close_gen1.notify_one();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Targeted barge-in for gen-1 must NOT hit stream 2.
+        client.barge_in("gen-1").await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(barge_in_rx.try_recv().is_err());
+
+        // Targeted barge-in for gen-2 MUST reach stream 2 (stream_tx was NOT cleared by gen-1 exit).
+        client.barge_in("gen-2").await;
+        let barged_gen = tokio::time::timeout(Duration::from_secs(3), barge_in_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(barged_gen, "gen-2");
+        assert_eq!(connection.readiness(), Readiness::Ready);
+
+        let mut saw_gen2_complete = false;
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(200), out_rx.recv()).await
+        {
+            match ev {
+                TalkerEvent::StreamFailed { generation_id, .. } => {
+                    panic!("cancelled gen-1 must not emit StreamFailed (got {generation_id})");
+                }
+                TalkerEvent::Output(out)
+                    if out.generation_id == "gen-2"
+                        && matches!(
+                            out.payload,
+                            Some(proto::talker_output::Payload::ResponseComplete(
+                                proto::ResponseComplete {
+                                    was_interrupted: true,
+                                }
+                            ))
+                        ) =>
+                {
+                    saw_gen2_complete = true;
+                    break;
+                }
+                TalkerEvent::Output(_) => {}
+            }
+        }
+        assert!(saw_gen2_complete);
+        shutdown.cancel();
     }
 }

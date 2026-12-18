@@ -14,11 +14,11 @@ from collections.abc import AsyncIterator
 
 import grpc
 
-from binding import AUDIO_MAGIC, InstanceSessionBinding
+from binding import AUDIO_HEADER_LEN, InstanceSessionBinding
 from config import TalkerConfig
 from proto import kaguya_pb2, kaguya_pb2_grpc
+from voice.endpointing import Endpointer
 from voice.opus_decoder import OpusDecoder
-from voice.turn_detector import TurnDetector
 
 logger = logging.getLogger(__name__)
 
@@ -136,13 +136,13 @@ class ListenerServiceImpl(kaguya_pb2_grpc.ListenerServiceServicer):
 
 
 class Listener:
-    """Owns RealtimeSTT, turn detection, audio socket, and ASR event queue."""
+    """Owns RealtimeSTT, utterance endpointing, audio socket, and ASR event queue."""
 
     def __init__(self, config: TalkerConfig, binding: InstanceSessionBinding) -> None:
         self._config = config
         self._binding = binding
         self._opus = OpusDecoder()
-        self._turn_detector = TurnDetector(config)
+        self._endpointer = Endpointer(config)
         self._event_queue: asyncio.Queue[kaguya_pb2.ListenerOutput] = asyncio.Queue()
         self._recorder = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -179,18 +179,11 @@ class Listener:
         codec = self._config.audio_input_codec
 
         try:
-            header = await reader.readexactly(len(AUDIO_MAGIC) + 32)
-        except asyncio.IncompleteReadError:
-            writer.close()
-            await writer.wait_closed()
-            return
-        if not self._binding.matches_audio_header(header):
-            logger.warning("Rejected audio socket with mismatched binding")
-            writer.close()
-            await writer.wait_closed()
-            return
-        logger.info("Audio client connected (codec=%s)", codec)
-        try:
+            header = await reader.readexactly(AUDIO_HEADER_LEN)
+            if not self._binding.matches_audio_header(header):
+                logger.warning("Rejected audio socket with mismatched binding")
+                return
+            logger.info("Audio client connected (codec=%s)", codec)
             while True:
                 length_bytes = await reader.readexactly(4)
                 length = struct.unpack(">I", length_bytes)[0]
@@ -206,6 +199,9 @@ class Listener:
                     self._recorder.feed_audio(pcm)
         except (asyncio.IncompleteReadError, ConnectionResetError):
             logger.info("Audio client disconnected")
+        finally:
+            writer.close()
+            await writer.wait_closed()
 
     # ── RealtimeSTT (blocking thread) ──
 
@@ -227,7 +223,7 @@ class Listener:
             # not when speech actually starts. Wiring those to the gateway
             # inverts the semantics and produces a deterministic phantom
             # `vad_speech_start` ~1ms after every final_transcript that
-            # cancels the just-dispatched turn (B7). See RealtimeSTT
+            # cancels the just-dispatched generation (B7). See RealtimeSTT
             # audio_recorder.py:457-464 for the docstring and 2076/2218 for
             # the real call sites.
             on_vad_start=self._on_vad_start,
@@ -261,7 +257,7 @@ class Listener:
             self._loop.call_soon_threadsafe(self._event_queue.put_nowait, event)
 
     def _on_vad_start(self) -> None:
-        self._turn_detector.on_speech_start()
+        self._endpointer.on_speech_start()
         self._enqueue(
             kaguya_pb2.ListenerOutput(
                 timestamp_ms=_now_ms(),
@@ -270,7 +266,7 @@ class Listener:
         )
 
     def _on_vad_stop(self, silence_duration_ms: float = 0.0) -> None:
-        self._turn_detector.on_vad_stop()
+        self._endpointer.on_vad_stop()
         self._enqueue(
             kaguya_pb2.ListenerOutput(
                 timestamp_ms=_now_ms(),
@@ -280,7 +276,7 @@ class Listener:
             )
         )
         if self._loop is not None:
-            utterance_epoch = self._turn_detector.utterance_epoch
+            utterance_epoch = self._endpointer.utterance_epoch
             asyncio.run_coroutine_threadsafe(
                 self._silence_tick_loop(utterance_epoch), self._loop
             )
@@ -292,7 +288,7 @@ class Listener:
                 partial_transcript=kaguya_pb2.PartialTranscript(text=text),
             )
         )
-        final = self._turn_detector.on_partial(text)
+        final = self._endpointer.on_partial(text)
         if final is not None:
             self._emit_final(final)
 
@@ -300,13 +296,13 @@ class Listener:
         tick_s = self._config.silence_tick_interval_ms / 1000.0
         while True:
             await asyncio.sleep(tick_s)
-            if self._turn_detector.utterance_epoch != started_utterance_epoch:
+            if self._endpointer.utterance_epoch != started_utterance_epoch:
                 return
-            final = self._turn_detector.on_silence_tick(started_utterance_epoch)
+            final = self._endpointer.on_silence_tick(started_utterance_epoch)
             if final is not None:
                 self._emit_final(final)
                 return
-            if self._turn_detector.has_emitted:
+            if self._endpointer.has_emitted:
                 return
 
     def _emit_final(self, text: str) -> None:

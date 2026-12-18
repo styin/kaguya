@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import type { Turn } from "../../types";
+import { entryKey } from "../../store";
+import type { TranscriptEntry } from "../../types";
 
 // Visible window width in ms (right edge = NOW, left edge = NOW - WINDOW).
 // Blocks beyond the left edge scroll off and are dropped.
@@ -11,16 +12,16 @@ const LANES = [
 ] as const;
 
 /**
- * Timeline strip — User and Talker activity atop the turns panel.
+ * Timeline strip — User and Talker activity atop the transcript panel.
  * Axis row labels NOW on the right, dropping back by quarters of the
  * visible window. Both lanes derive from the event log.
  */
 export function TimelineStrip({
-  turns,
+  entries,
   onSelect,
   selectedKey,
 }: {
-  turns: Turn[];
+  entries: TranscriptEntry[];
   onSelect: (key: string | null) => void;
   selectedKey: string | null;
 }) {
@@ -44,44 +45,53 @@ export function TimelineStrip({
             <span className="lane-gutter">{L.label}</span>
             <div className="net-track">
               {L.id === "user" &&
-                turns
-                  .filter((t) => t.kind === "user")
-                  .map((t, i) =>
-                    t.kind === "user" ? (
+                entries
+                  .filter((e) => e.kind === "user")
+                  .map((e) => {
+                    if (e.kind !== "user") return null;
+                    const key = entryKey(e);
+                    return (
                       <Block
-                        key={`u${i}`}
+                        key={e.input_id}
                         kind="user"
-                        startMs={t.ts}
-                        endMs={t.ts + 600}
+                        startMs={e.ts}
+                        endMs={e.ts + 600}
                         now={now}
-                        selected={selectedKey === `user:${t.ts}`}
-                        onClick={() => onSelect(`user:${t.ts}`)}
+                        selected={selectedKey === key}
+                        onClick={() => onSelect(key)}
                       />
-                    ) : null,
-                  )}
+                    );
+                  })}
               {L.id === "talker" &&
-                turns
-                  .filter((t) => t.kind === "assistant")
-                  .map((t, i) =>
-                    t.kind === "assistant" ? (
+                entries
+                  .filter((e) => e.kind === "assistant")
+                  .map((e) => {
+                    if (e.kind !== "assistant") return null;
+                    const key = entryKey(e);
+                    const outcome = e.completion?.outcome ?? null;
+                    const blockKind =
+                      outcome === null
+                        ? "talker live"
+                        : outcome === "completed"
+                          ? "talker"
+                          : "interrupted";
+                    const endMs =
+                      e.completion === null
+                        ? now
+                        : e.completion.completed_at ?? e.started_at;
+                    return (
                       <Block
-                        key={`a${i}`}
-                        kind={
-                          t.complete_at === null
-                            ? "talker live"
-                            : t.interrupted
-                              ? "interrupted"
-                              : "talker"
-                        }
-                        startMs={t.started_at}
-                        endMs={t.complete_at ?? now}
+                        key={e.generation_id}
+                        kind={blockKind}
+                        startMs={e.started_at}
+                        endMs={endMs}
                         now={now}
-                        selected={selectedKey === `assistant:${t.generation_id}`}
-                        label={t.generation_id.slice(0, 8)}
-                        onClick={() => onSelect(`assistant:${t.generation_id}`)}
+                        selected={selectedKey === key}
+                        label={e.generation_id.slice(0, 8)}
+                        onClick={() => onSelect(key)}
                       />
-                    ) : null,
-                  )}
+                    );
+                  })}
             </div>
           </div>
         ))}
